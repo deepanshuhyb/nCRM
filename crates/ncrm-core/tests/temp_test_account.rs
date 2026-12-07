@@ -4,11 +4,19 @@
 //! Postgres, password/email-OTP login, RLS preservation, and hijack refusals.
 
 use ncrm_core::access::Actor;
+use ncrm_core::attendance;
 use ncrm_core::auth::{self, AuthConfig, TempTestAccountConfig};
+use ncrm_core::batches;
 use ncrm_core::branches;
 use ncrm_core::db::{TenantTx, MIGRATOR};
+use ncrm_core::events;
+use ncrm_core::fees::{self, DuesQuery, PaymentsQuery};
+use ncrm_core::leads;
+use ncrm_core::messaging;
 use ncrm_core::orgs::{self, ProvisionStudio};
+use ncrm_core::plans;
 use ncrm_core::staff::{self, StaffEdit, StaffRole};
+use ncrm_core::students;
 use ncrm_core::Error;
 use sqlx::PgPool;
 
@@ -112,13 +120,52 @@ async fn seeds_temp_studio_and_account_idempotently_under_concurrency(pool: PgPo
         1
     );
 
-    // Repeating startup does not recreate anything or duplicate branches.
+    // Repeating startup does not recreate anything or duplicate sample data.
     let o3 = auth::ensure_temp_test_account(&pool, &cfg).await.unwrap();
     assert!(!o3.created_studio);
     assert!(!o3.created_account);
+    assert!(!o3.seeded_sample_data);
 
+    let actor = Actor {
+        staff_id: o1.staff_id,
+        role: StaffRole::Owner,
+    };
     let mut tx = TenantTx::begin(&pool, o1.org_id).await.unwrap();
-    assert_eq!(branches::list(&mut tx).await.unwrap().len(), 1);
+    assert!(branches::list(&mut tx).await.unwrap().len() >= 2);
+    assert!(staff::list(&mut tx).await.unwrap().len() >= 5);
+    assert!(plans::list(&mut tx).await.unwrap().len() >= 4);
+    assert!(
+        batches::list(&mut tx, batches::ListQuery::default())
+            .await
+            .unwrap()
+            .len()
+            >= 4
+    );
+    assert!(
+        students::list(&mut tx, students::ListQuery::default())
+            .await
+            .unwrap()
+            .total
+            >= 12
+    );
+    assert!(leads::list(&mut tx, actor, None).await.unwrap().len() >= 4);
+    assert!(events::list(&mut tx, actor).await.unwrap().len() >= 2);
+    let inbox = messaging::inbox(&mut tx, actor).await.unwrap();
+    assert!(inbox.len() >= 3);
+    assert!(inbox.iter().any(|c| c.needs_staff));
+    let dues = fees::dues(&mut tx, actor, DuesQuery::default())
+        .await
+        .unwrap();
+    assert!(!dues.items.is_empty());
+    let payments = fees::payments(&mut tx, actor, PaymentsQuery::default())
+        .await
+        .unwrap();
+    assert!(!payments.items.is_empty());
+    let alerts = attendance::alerts(&mut tx, actor).await.unwrap();
+    assert!(
+        !alerts.unmarked.is_empty() || !alerts.streaks.is_empty(),
+        "sample studio should have attendance alerts to display"
+    );
     assert!(sqlx::query("SELECT 1 FROM platform.accounts")
         .fetch_optional(tx.conn())
         .await
@@ -145,9 +192,10 @@ async fn seeds_temp_studio_and_account_idempotently_under_concurrency(pool: PgPo
     // Updating TEMP_TEST_PASSWORD updates the stored password cleanly.
     let mut rotated = cfg.clone();
     rotated.password = "RotatedTemp#2026!".into();
-    auth::ensure_temp_test_account(&pool, &rotated)
+    let o4 = auth::ensure_temp_test_account(&pool, &rotated)
         .await
         .unwrap();
+    assert!(!o4.seeded_sample_data);
     assert!(
         auth::login_with_password(&pool, &auth_cfg(), &cfg.email, &cfg.password)
             .await
@@ -158,6 +206,52 @@ async fn seeds_temp_studio_and_account_idempotently_under_concurrency(pool: PgPo
             .await
             .is_ok()
     );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn populates_existing_empty_temp_studio_once_only(pool: PgPool) {
+    let mut cfg = TempTestAccountConfig::from_vars(|k| match k {
+        "ENABLE_TEMP_TEST_ACCOUNT" => Some("true".into()),
+        _ => None,
+    })
+    .unwrap()
+    .unwrap();
+    cfg.studio_slug = "empty-temp-studio".into();
+    cfg.phone = "+916000000098".into();
+    cfg.email = "empty-temp@ncrm.test".into();
+
+    // Simulate an earlier empty temp studio (1 branch, 0 students/classes).
+    let (org, owner) = orgs::provision(
+        &pool,
+        ProvisionStudio {
+            name: cfg.studio_name.clone(),
+            slug: cfg.studio_slug.clone(),
+            owner_phone: cfg.phone.clone(),
+            owner_name: cfg.owner_name.clone(),
+            timezone: None,
+        },
+    )
+    .await
+    .unwrap();
+    let mut tx = TenantTx::begin(&pool, org.id).await.unwrap();
+    branches::create(
+        &mut tx,
+        branches::NewBranch {
+            name: "Main Branch".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let first = auth::ensure_temp_test_account(&pool, &cfg).await.unwrap();
+    assert!(!first.created_studio);
+    assert!(first.seeded_sample_data);
+    assert_eq!(first.staff_id, owner.id);
+
+    let second = auth::ensure_temp_test_account(&pool, &cfg).await.unwrap();
+    assert!(!second.seeded_sample_data);
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]

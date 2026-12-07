@@ -2210,6 +2210,7 @@ pub struct TempTestSeedOutcome {
     pub studio_slug: String,
     pub created_studio: bool,
     pub created_account: bool,
+    pub seeded_sample_data: bool,
 }
 
 /// Idempotently upsert `platform.accounts` credentials for the temporary test owner
@@ -2369,29 +2370,27 @@ pub async fn ensure_temp_test_account(
         }
 
         let mut tenant_tx = crate::db::TenantTx::from_owner_tx(tx, org_id).await?;
+        let actor = crate::access::Actor {
+            staff_id,
+            role: StaffRole::Owner,
+        };
         if staff_email.as_deref() != Some(email.as_str()) {
             crate::staff::set_email(&mut tenant_tx, staff_id, Some(&email)).await?;
         }
-        let branch_count: i64 = sqlx::query_scalar("SELECT count(*) FROM branches")
-            .fetch_one(tenant_tx.conn())
-            .await?;
-        if branch_count == 0 {
-            crate::branches::create(
-                &mut tenant_tx,
-                crate::branches::NewBranch {
-                    name: "Main Branch".into(),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        }
+        let seeded_sample_data = crate::demo_seed::seed_temp_studio(&mut tenant_tx, actor).await?;
         tenant_tx.commit().await?;
+        if seeded_sample_data {
+            let _ =
+                crate::messaging::send_queued(pool, org_id, &crate::whatsapp::MessageSender::Test)
+                    .await?;
+        }
         return Ok(TempTestSeedOutcome {
             org_id,
             staff_id,
             studio_slug,
             created_studio: false,
             created_account,
+            seeded_sample_data,
         });
     }
 
@@ -2411,16 +2410,12 @@ pub async fn ensure_temp_test_account(
         role: owner.role,
     };
     crate::staff::set_email(&mut tenant_tx, owner.id, Some(&email)).await?;
-    crate::billing::subscribe_test_mode(&mut tenant_tx, actor, "pro").await?;
-    crate::branches::create(
-        &mut tenant_tx,
-        crate::branches::NewBranch {
-            name: "Main Branch".into(),
-            ..Default::default()
-        },
-    )
-    .await?;
+    let seeded_sample_data = crate::demo_seed::seed_temp_studio(&mut tenant_tx, actor).await?;
     tenant_tx.commit().await?;
+    if seeded_sample_data {
+        let _ = crate::messaging::send_queued(pool, org.id, &crate::whatsapp::MessageSender::Test)
+            .await?;
+    }
 
     Ok(TempTestSeedOutcome {
         org_id: org.id,
@@ -2428,5 +2423,6 @@ pub async fn ensure_temp_test_account(
         studio_slug,
         created_studio: true,
         created_account,
+        seeded_sample_data,
     })
 }

@@ -49,12 +49,30 @@ async fn temp_test_account_logs_in_over_http_and_uses_owner_endpoints(pool: PgPo
     assert_eq!(ok.json["studio"]["role"], "owner");
     let cookie = cookie_pair(ok.set_cookie.as_deref().expect("session cookie"));
 
-    // Owner can list seeded branch and create a second branch (pro plan active).
+    // Owner sees rich seeded sample data across branches, students, leads, events, fees, and inbox,
+    // and can create a new branch (pro plan active).
     let list = app
         .call(Method::GET, "/branches", None, Some(&cookie))
         .await;
     assert_eq!(list.status, StatusCode::OK);
-    assert_eq!(list.json.as_array().unwrap().len(), 1);
+    assert!(list.json.as_array().unwrap().len() >= 2);
+
+    for (path, key) in [("/students", "items"), ("/fees/dues", "items")] {
+        let res = app.call(Method::GET, path, None, Some(&cookie)).await;
+        assert_eq!(res.status, StatusCode::OK, "{path}: {:?}", res.json);
+        assert!(
+            !res.json[key].as_array().unwrap().is_empty(),
+            "{path} should be populated"
+        );
+    }
+    for path in ["/batches", "/leads", "/events", "/inbox"] {
+        let res = app.call(Method::GET, path, None, Some(&cookie)).await;
+        assert_eq!(res.status, StatusCode::OK, "{path}: {:?}", res.json);
+        assert!(
+            !res.json.as_array().unwrap().is_empty(),
+            "{path} should be populated"
+        );
+    }
 
     let created = app
         .call(

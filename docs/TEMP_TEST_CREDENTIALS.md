@@ -14,7 +14,7 @@ When enabled, you can sign in on `/sign-in` using the normal **Email or phone + 
 | **Phone ID** | `+916000000099` (or `6000000099`) |
 | **Password** | `TempTest#2026!` |
 | **Role** | `owner` |
-| **Studio (env-gated bootstrap)** | `temp-test-studio` (*Temp Test Studio*, active test-mode Pro plan, *Main Branch*) |
+| **Studio (env-gated bootstrap)** | `temp-test-studio` (*Temp Test Studio*, Pro test plan, 2 branches, 4 classes, 12 students, 14 days attendance, fees/payments, 4 leads, 2 events, 3 inbox chats) |
 | **Studio (local `ncrm-dev-seed`)** | `rhythm-house` (*Rhythm House*, seeded demo data) |
 
 ## How It Is Enabled (Off by Default)
@@ -62,8 +62,9 @@ Complete **every step below** before going live in production:
    ```
 3. **Remove the temporary bootstrap code before production release:**
    - Remove `TempTestAccountConfig`, `TempTestSeedOutcome`, `DEFAULT_TEMP_TEST_*`, `upsert_temp_account_credentials`, and `ensure_temp_test_account` from `crates/ncrm-core/src/auth.rs`.
+   - Remove `crates/ncrm-core/src/demo_seed.rs` (and `pub mod demo_seed;` from `crates/ncrm-core/src/lib.rs`).
    - Remove the `TempTestAccountConfig` startup hook from `crates/ncrm-api/src/main.rs`.
-   - Remove `ensure_dev_temp_owner` from `crates/ncrm-api/src/bin/ncrm-dev-seed.rs` (if not wanted in local dev).
+   - Remove `ensure_dev_temp_owner` and `demo_seed::ensure_dev_extras` from `crates/ncrm-api/src/bin/ncrm-dev-seed.rs` (if not wanted in local dev).
    - Remove `ENABLE_TEMP_TEST_ACCOUNT` / `TEMP_TEST_*` from `.env.example`, `deploy/.env.example`, `deploy/docker-compose.yml`, `deploy/test_agent37_deploy.py`, `docs/ARCHITECTURE.md`, and `docs/DEPLOY.md`.
    - Remove `crates/ncrm-core/tests/temp_test_account.rs`, `crates/ncrm-api/tests/temp_test_account_api.rs`, and this file (`docs/TEMP_TEST_CREDENTIALS.md`).
 4. **Re-run `./.agents/skills/test-based-phases/scripts/verify-phase.sh`** after removal and verify `ENABLE_TEMP_TEST_ACCOUNT` returns zero matches in the repo.

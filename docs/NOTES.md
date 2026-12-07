@@ -25,7 +25,7 @@ Template:
 - Even when gated behind `ENABLE_TEMP_TEST_ACCOUNT=true`, blindly upserting into an existing `platform.accounts` row or pre-existing studio could overwrite a real user's password or inject an owner into a real tenant if a slug/phone/email collided.
 
 **What we did:**
-- Added `TempTestAccountConfig` (`ENABLE_TEMP_TEST_ACCOUNT=false` by default) and `auth::ensure_temp_test_account` in `crates/ncrm-core/src/auth.rs`, called only when explicitly opted in at `ncrm-api` startup and also wired for local dev in `ncrm-dev-seed`.
+- Added `TempTestAccountConfig` (`ENABLE_TEMP_TEST_ACCOUNT=false` by default) and `auth::ensure_temp_test_account` in `crates/ncrm-core/src/auth.rs`, paired with `demo_seed::seed_temp_studio` in `crates/ncrm-core/src/demo_seed.rs` (2 branches, 5 staff, 4 classes across Mon–Sun, 12 students, 14 days attendance, fees/payments/discounts, 4 leads, 2 events, and 3 test-mode WhatsApp inbox chats), plus `demo_seed::ensure_dev_extras` for `ncrm-dev-seed`.
 - Protected bootstrap with a transaction advisory lock, conflict refusals if the target email/phone/studio belongs to someone else or was deactivated, `password` redaction in `Debug`, zero credential logging, and full removal steps in `docs/TEMP_TEST_CREDENTIALS.md`.
 
 **Consequences:** Production keeps `ENABLE_TEMP_TEST_ACCOUNT=false` and remains closed unless explicitly enabled. We **must** delete the temporary account code, env flags, DB rows, and `docs/TEMP_TEST_CREDENTIALS.md` before production cutover.

@@ -93,6 +93,7 @@ async fn main() -> anyhow::Result<()> {
         if history(&pool, org.id, me).await? {
             println!("Added four weeks of attendance and this month's payments, so the graphs have something to show.");
         }
+        ncrm_core::demo_seed::ensure_dev_extras(&pool, org.id, me).await?;
         entered_when_they_joined(&pool, org.id).await?;
         return Ok(());
     }
@@ -432,6 +433,7 @@ async fn main() -> anyhow::Result<()> {
     tx.commit().await?;
     ensure_dev_temp_owner(&pool, org.id).await?;
     history(&pool, org.id, me).await?;
+    ncrm_core::demo_seed::ensure_dev_extras(&pool, org.id, me).await?;
     entered_when_they_joined(&pool, org.id).await?;
 
     println!(

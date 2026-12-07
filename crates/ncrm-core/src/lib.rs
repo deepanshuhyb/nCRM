@@ -16,6 +16,7 @@ pub mod breaks;
 pub mod credits;
 pub mod crypto;
 pub mod db;
+pub mod demo_seed;
 pub mod email;
 pub mod enrollments;
 pub mod error;
