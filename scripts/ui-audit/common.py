@@ -50,13 +50,16 @@ def sign_in(context, phone):
     output, which is where the local-only `Log` code sender prints it."""
     page = context.new_page()
     page.goto(URL + "/sign-in", wait_until="networkidle")
-    page.locator("input").first.fill(phone)
-    page.get_by_role("button").first.click()
+    code_toggle = page.get_by_role("button", name=re.compile("6-digit code", re.I))
+    if code_toggle.count():
+        code_toggle.first.click()
+    page.locator("#code-identifier, input").first.fill(phone)
+    page.get_by_role("button", name=re.compile("Send", re.I)).first.click()
     time.sleep(2)
     codes = re.findall(r"sign-in code for \+91%s: (\d+)" % phone, open(DEV_LOG).read())
     if not codes:
         raise SystemExit(f"No sign-in code for {phone} in {DEV_LOG}. Is NCRM_DEV_LOG right?")
-    page.locator("input").last.fill(codes[-1])
+    page.locator("#code, input").last.fill(codes[-1])
     button = page.get_by_role("button", name=re.compile("Sign in|Verify|Continue", re.I))
     if button.count():
         button.first.click()

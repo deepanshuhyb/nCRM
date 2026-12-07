@@ -8,6 +8,7 @@ import { formatDate, formatRupees } from "@/lib/format";
 import { PAYMENT_METHOD_LABEL } from "@/lib/types";
 
 import { PrintButton } from "./print-button";
+import { SendReceiptWhatsapp } from "./send-whatsapp";
 
 export const metadata: Metadata = { title: "Receipt" };
 
@@ -21,10 +22,13 @@ export default async function ReceiptPage({ params }: PageProps<"/fees/receipts/
   return (
     <Page narrow>
       <div className="no-print flex flex-wrap items-center justify-between gap-3">
-        <Link href={`/students/${payment.student_id}#fees`} className="btn btn-quiet px-0">
+        <Link href={`/students/${payment.student_id}#fees`} className="back-link self-start">
           {payment.student_name}
         </Link>
-        <PrintButton />
+        <span className="flex flex-wrap items-center gap-2">
+          {!cancelled ? <SendReceiptWhatsapp id={payment.id} /> : null}
+          <PrintButton />
+        </span>
       </div>
 
       <article aria-labelledby="receipt-title" className="receipt flex flex-col gap-5 p-7">

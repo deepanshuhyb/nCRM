@@ -16,6 +16,13 @@ const OWNER: &str = "+919876543210";
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn another_site_cannot_make_changes_with_the_owners_cookie(pool: PgPool) {
     let alpha = studio(&pool, "alpha").await;
+    sqlx::query(
+        "UPDATE subscriptions SET plan_code = 'growth', status = 'active' WHERE org_id = $1",
+    )
+    .bind(alpha.id)
+    .execute(&pool)
+    .await
+    .unwrap();
     branch(&pool, &alpha, "Alpha North").await;
     hire(&pool, &alpha, OWNER, StaffRole::Owner).await;
     let app = TestApp::new(pool.clone());
@@ -288,4 +295,86 @@ async fn a_spoofed_ip_header_is_ignored_unless_our_proxy_sets_it(pool: PgPool) {
             .await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "client {i}");
     }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn rate_limits_are_shared_across_multiple_api_instances(pool: PgPool) {
+    let sec = SecurityConfig {
+        code_requests_per_window: 2,
+        ..test_security()
+    };
+    let app1 = TestApp::with_security(pool.clone(), sec.clone());
+    let app2 = TestApp::with_security(pool, sec);
+
+    let r1 = app1
+        .call(
+            Method::POST,
+            "/auth/code",
+            Some(json!({ "phone": "+919876500111" })),
+            None,
+        )
+        .await;
+    assert_eq!(r1.status, StatusCode::ACCEPTED);
+
+    let r2 = app2
+        .call(
+            Method::POST,
+            "/auth/code",
+            Some(json!({ "phone": "+919876500112" })),
+            None,
+        )
+        .await;
+    assert_eq!(r2.status, StatusCode::ACCEPTED);
+
+    let r3 = app1
+        .call(
+            Method::POST,
+            "/auth/code",
+            Some(json!({ "phone": "+919876500113" })),
+            None,
+        )
+        .await;
+    assert_eq!(r3.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn concurrent_rate_limits_across_two_instances_never_exceed_budget(pool: PgPool) {
+    let sec = SecurityConfig {
+        code_requests_per_window: 3,
+        ..test_security()
+    };
+    let app1 = std::sync::Arc::new(TestApp::with_security(pool.clone(), sec.clone()));
+    let app2 = std::sync::Arc::new(TestApp::with_security(pool, sec));
+
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let target = if i % 2 == 0 {
+            app1.clone()
+        } else {
+            app2.clone()
+        };
+        handles.push(tokio::spawn(async move {
+            target
+                .call(
+                    Method::POST,
+                    "/auth/code",
+                    Some(json!({ "phone": format!("+9198765111{i:02}") })),
+                    None,
+                )
+                .await
+                .status
+        }));
+    }
+
+    let mut accepted = 0;
+    let mut limited = 0;
+    for h in handles {
+        match h.await.unwrap() {
+            StatusCode::ACCEPTED => accepted += 1,
+            StatusCode::TOO_MANY_REQUESTS => limited += 1,
+            other => panic!("unexpected status under rate limit burst: {other}"),
+        }
+    }
+    assert_eq!(accepted, 3);
+    assert_eq!(limited, 5);
 }

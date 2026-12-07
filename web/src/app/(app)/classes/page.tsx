@@ -1,10 +1,12 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 
+import { TeacherSchedulesCard } from "./teacher-schedules-card";
 import { Timetable } from "@/components/timetable";
 import { Page } from "@/components/ui";
-import { getMe, getSummary, listBatches, listBranches } from "@/lib/api-server";
-import { isoWeekday, scheduleSummary } from "@/lib/format";
+import { getMe, getSummary, listBatches, listBranches, listStaff } from "@/lib/api-server";
+import { addDays, isoWeekday, scheduleSummary } from "@/lib/format";
+import { buildTeacherSchedules, weekMondayFor } from "@/lib/teacher-schedules";
 
 export const metadata: Metadata = { title: "Classes" };
 
@@ -16,11 +18,35 @@ export default async function ClassesPage({ searchParams }: PageProps<"/classes"
   const [me, branches, summary] = await Promise.all([getMe(), listBranches(), getSummary()]);
   const studio = me.studio!;
   const can = new Set(studio.capabilities);
+  const canManageStaff = can.has("manage_staff");
   const branch = branches.find((b) => b.id === branchParam);
-  const [running, everything] = await Promise.all([
+  const [running, everything, staff] = await Promise.all([
     listBatches({ branchId: branch?.id }),
     showArchived ? listBatches({ branchId: branch?.id, archived: true }) : Promise.resolve(null),
+    canManageStaff ? listStaff() : Promise.resolve([]),
   ]);
+  const thisMonday = weekMondayFor(summary.today);
+  const showBranch = !branch && branches.length > 1;
+  const teacherSchedules = canManageStaff
+    ? {
+        thisWeek: buildTeacherSchedules({
+          weekStart: thisMonday,
+          studioName: studio.org_name,
+          batches: running,
+          staff,
+          showBranch,
+          branchName: branch?.name,
+        }),
+        nextWeek: buildTeacherSchedules({
+          weekStart: addDays(thisMonday, 7),
+          studioName: studio.org_name,
+          batches: running,
+          staff,
+          showBranch,
+          branchName: branch?.name,
+        }),
+      }
+    : null;
   const archived = everything?.filter((b) => !b.active) ?? [];
   const scheduled = running.filter((b) => b.slots.length > 0);
   const full = running.filter((b) => b.capacity !== null && b.enrolled >= b.capacity).length;
@@ -39,13 +65,18 @@ export default async function ClassesPage({ searchParams }: PageProps<"/classes"
     <Page>
       <div className="page-head">
         <div>
-          <h1 className="h-page">Classes</h1>
+          <h1 className="h-page">Classes &amp; schedule</h1>
           <p className="lead">
             {running.length === 0
-              ? "No classes yet."
-              : `${running.length} ${running.length === 1 ? "class" : "classes"}, ${places} ${places === 1 ? "student" : "students"} in them${
+              ? "Weekly class timetable. Add your first class to see it on the grid."
+              : `Weekly timetable: ${running.length} ${running.length === 1 ? "class" : "classes"}, ${places} ${places === 1 ? "student" : "students"} in them${
                   full > 0 ? `. ${full} ${full === 1 ? "is" : "are"} full.` : "."
-                }`}
+                }`}{" "}
+            Need a one-off extra session? Use{" "}
+            <Link href="/attendance" className="underline">
+              Today
+            </Link>
+            .
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -91,14 +122,22 @@ export default async function ClassesPage({ searchParams }: PageProps<"/classes"
           ) : null}
         </section>
       ) : (
-        <section aria-label="This week's timetable" className="panel p-3 sm:p-4">
-          <Timetable
-            batches={scheduled}
-            todayWeekday={isoWeekday(summary.today)}
-            myStaffId={studio.staff_id}
-            showBranch={!branch && branches.length > 1}
-          />
-        </section>
+        <>
+          <section aria-label="This week's timetable" className="panel p-3 sm:p-4">
+            <Timetable
+              batches={scheduled}
+              todayWeekday={isoWeekday(summary.today)}
+              myStaffId={studio.staff_id}
+              showBranch={showBranch}
+            />
+          </section>
+          {teacherSchedules ? (
+            <TeacherSchedulesCard
+              thisWeek={teacherSchedules.thisWeek}
+              nextWeek={teacherSchedules.nextWeek}
+            />
+          ) : null}
+        </>
       )}
 
       <div>

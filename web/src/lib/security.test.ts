@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import { apiTarget, FORWARDED_REQUEST_HEADERS, pickHeaders } from "./bff";
+import { apiTarget, FORWARDED_REQUEST_HEADERS, pickHeaders, RETURNED_RESPONSE_HEADERS } from "./bff";
 import { buildCsp, newNonce } from "./csp";
+import { isPublicPath } from "./public-routes";
 import { safeNextPath } from "./safe-redirect";
 
 const API = "http://127.0.0.1:8080";
@@ -37,6 +38,20 @@ describe("safeNextPath", () => {
   });
 });
 
+describe("isPublicPath", () => {
+  it("allows legal, auth, and studio inquiry routes without a session", () => {
+    for (const path of ["/sign-in", "/sign-up", "/privacy", "/terms", "/refunds", "/inquire/rhythm-house"]) {
+      expect(isPublicPath(path)).toBe(true);
+    }
+  });
+
+  it("requires a session for app routes and ambiguous prefixes", () => {
+    for (const path of ["/", "/students", "/leads", "/studio", "/inquire", "/inquire/", "/privacy-extra"]) {
+      expect(isPublicPath(path)).toBe(false);
+    }
+  });
+});
+
 describe("apiTarget", () => {
   it("maps allowed paths onto the API origin", () => {
     expect(apiTarget(API, ["auth", "me"], "")?.toString()).toBe(`${API}/auth/me`);
@@ -47,9 +62,30 @@ describe("apiTarget", () => {
     expect(apiTarget(API, ["students", "0b8f3e1c-1f2a-4c3d-9e8f-123456789abc", "credits", "take-back"], "")?.pathname).toBe(
       "/students/0b8f3e1c-1f2a-4c3d-9e8f-123456789abc/credits/take-back",
     );
-    for (const top of ["batches", "plans", "rooms", "enrollments"]) {
+    for (const top of ["batches", "billing", "bookings", "breaks", "contacts", "events", "integrations", "leads", "onboarding", "plans", "rooms", "enrollments", "studio"]) {
       expect(apiTarget(API, [top], "")?.pathname).toBe(`/${top}`);
     }
+    expect(apiTarget(API, ["onboarding", "whatsapp", "auth-url"], "?redirect_uri=https://app.ncrm.test/studio")?.pathname).toBe(
+      "/onboarding/whatsapp/auth-url",
+    );
+    expect(apiTarget(API, ["students", "0b8f3e1c-1f2a-4c3d-9e8f-123456789abc", "consent"], "")?.pathname).toBe(
+      "/students/0b8f3e1c-1f2a-4c3d-9e8f-123456789abc/consent",
+    );
+    expect(apiTarget(API, ["students", "0b8f3e1c-1f2a-4c3d-9e8f-123456789abc", "progress"], "")?.pathname).toBe(
+      "/students/0b8f3e1c-1f2a-4c3d-9e8f-123456789abc/progress",
+    );
+    expect(apiTarget(API, ["erasure-jobs"], "")).toBeNull();
+    expect(apiTarget(API, ["v1", "students"], "")).toBeNull();
+    expect(apiTarget(API, ["webhooks", "leads"], "")).toBeNull();
+    expect(apiTarget(API, ["public", "leads", "mudra-studio"], "")?.pathname).toBe(
+      "/public/leads/mudra-studio",
+    );
+    expect(apiTarget(API, ["public"], "")).toBeNull();
+    expect(apiTarget(API, ["public", "leads"], "")).toBeNull();
+    expect(apiTarget(API, ["public", "other", "x"], "")).toBeNull();
+    expect(apiTarget(API, ["contacts", "0b8f3e1c-1f2a-4c3d-9e8f-123456789abc", "merge"], "")?.pathname).toBe(
+      "/contacts/0b8f3e1c-1f2a-4c3d-9e8f-123456789abc/merge",
+    );
   });
 
   it("reaches attendance, and nothing that only looks like it", () => {
@@ -65,9 +101,19 @@ describe("apiTarget", () => {
   it("reaches fees", () => {
     const id = "0b8f3e1c-1f2a-4c3d-9e8f-123456789abc";
     expect(apiTarget(API, ["fees", "dues"], "?branch_id=" + id)?.toString()).toBe(`${API}/fees/dues?branch_id=${id}`);
+    expect(apiTarget(API, ["fees", "backfill"], "")?.pathname).toBe("/fees/backfill");
+    expect(apiTarget(API, ["fees", "razorpay"], "")?.pathname).toBe("/fees/razorpay");
+    expect(apiTarget(API, ["fees", "reminders"], "")?.pathname).toBe("/fees/reminders");
     expect(apiTarget(API, ["payments", id, "void"], "")?.pathname).toBe(`/payments/${id}/void`);
+    expect(apiTarget(API, ["payments", id, "whatsapp"], "")?.pathname).toBe(`/payments/${id}/whatsapp`);
     expect(apiTarget(API, ["charges", id, "void"], "")?.pathname).toBe(`/charges/${id}/void`);
+    expect(apiTarget(API, ["charges", id, "waive"], "")?.pathname).toBe(`/charges/${id}/waive`);
     expect(apiTarget(API, ["students", id, "payments"], "")?.pathname).toBe(`/students/${id}/payments`);
+    expect(apiTarget(API, ["students", id, "payment-links"], "")?.pathname).toBe(`/students/${id}/payment-links`);
+    expect(apiTarget(API, ["messaging", "wallet", "top-up"], "")?.pathname).toBe("/messaging/wallet/top-up");
+    expect(apiTarget(API, ["messaging", "wallet", "checkout"], "")?.pathname).toBe("/messaging/wallet/checkout");
+    expect(apiTarget(API, ["billing", "checkout"], "")?.pathname).toBe("/billing/checkout");
+    expect(apiTarget(API, ["billing", "invoices", id], "")?.pathname).toBe(`/billing/invoices/${id}`);
     expect(apiTarget(API, ["fee"], "")).toBeNull();
     expect(apiTarget(API, ["payouts"], "")).toBeNull();
   });
@@ -75,8 +121,22 @@ describe("apiTarget", () => {
   it("reaches reports", () => {
     const id = "0b8f3e1c-1f2a-4c3d-9e8f-123456789abc";
     expect(apiTarget(API, ["reports", "attendance"], "?days=28")?.toString()).toBe(`${API}/reports/attendance?days=28`);
+    expect(apiTarget(API, ["reports", "range"], "?from=2026-11-01&to=2026-11-27")?.pathname).toBe("/reports/range");
+    expect(apiTarget(API, ["reports", "export"], "?kind=attendance&from=2026-11-01&to=2026-11-27")?.pathname).toBe(
+      "/reports/export",
+    );
+    expect(apiTarget(API, ["reports", "morning-summary"], "")?.pathname).toBe("/reports/morning-summary");
     expect(apiTarget(API, ["batches", id, "history"], "")?.pathname).toBe(`/batches/${id}/history`);
     expect(apiTarget(API, ["report"], "")).toBeNull();
+  });
+
+  it("reaches inbox and messaging", () => {
+    const id = "0b8f3e1c-1f2a-4c3d-9e8f-123456789abc";
+    expect(apiTarget(API, ["inbox", "start"], "")?.pathname).toBe("/inbox/start");
+    expect(apiTarget(API, ["inbox", id, "template"], "")?.pathname).toBe(`/inbox/${id}/template`);
+    expect(apiTarget(API, ["inbox", "media", id], "")?.pathname).toBe(`/inbox/media/${id}`);
+    expect(apiTarget(API, ["messaging", "ai"], "")?.pathname).toBe("/messaging/ai");
+    expect(apiTarget(API, ["messaging", "templates", id], "")?.pathname).toBe(`/messaging/templates/${id}`);
   });
 
   it.each([
@@ -118,6 +178,17 @@ describe("pickHeaders", () => {
     expect(out.get("x-forwarded-for")).toBeNull();
     expect(out.get("authorization")).toBeNull();
     expect(out.get("x-real-ip")).toBe("203.0.113.9");
+
+    const resHeaders = new Headers({
+      "content-type": "application/pdf",
+      "content-disposition": "attachment; filename=\"fee.pdf\"",
+      "set-cookie": "ignored-by-pickHeaders",
+      "x-internal": "secret",
+    });
+    const outRes = pickHeaders(resHeaders, RETURNED_RESPONSE_HEADERS);
+    expect(outRes.get("content-type")).toBe("application/pdf");
+    expect(outRes.get("content-disposition")).toBe("attachment; filename=\"fee.pdf\"");
+    expect(outRes.get("x-internal")).toBeNull();
   });
 });
 
@@ -214,5 +285,67 @@ describe("upload limits at the gateway", async () => {
     expect((await readCapped(stream([10, 20]), 30))?.byteLength).toBe(30);
     expect(await readCapped(stream([10, 20, 1]), 30)).toBeNull();
     expect((await readCapped(null, 30))?.byteLength).toBe(0);
+  });
+});
+
+describe("account and password auth routes", async () => {
+  const { isPublicPath } = await import("./public-routes");
+  const { apiTarget } = await import("./bff");
+
+  it("allows unauthenticated access to password recovery and verification screens", () => {
+    expect(isPublicPath("/forgot-password")).toBe(true);
+    expect(isPublicPath("/reset-password")).toBe(true);
+    expect(isPublicPath("/verify-email")).toBe(true);
+    expect(isPublicPath("/auth/google/callback")).toBe(true);
+    expect(isPublicPath("/more")).toBe(false);
+    expect(isPublicPath("/team")).toBe(false);
+  });
+
+  it("maps account and password auth endpoints cleanly through the BFF", () => {
+    const origin = "http://127.0.0.1:8080";
+    expect(apiTarget(origin, ["auth", "login"], "")?.toString()).toBe(`${origin}/auth/login`);
+    expect(apiTarget(origin, ["auth", "google", "status"], "")?.toString()).toBe(
+      `${origin}/auth/google/status`,
+    );
+    expect(apiTarget(origin, ["auth", "google", "start"], "")?.toString()).toBe(
+      `${origin}/auth/google/start`,
+    );
+    expect(apiTarget(origin, ["auth", "google", "exchange"], "")?.toString()).toBe(
+      `${origin}/auth/google/exchange`,
+    );
+    expect(apiTarget(origin, ["auth", "google", "ticket"], "?token=abc")?.toString()).toBe(
+      `${origin}/auth/google/ticket?token=abc`,
+    );
+    expect(apiTarget(origin, ["auth", "password", "forgot"], "")?.toString()).toBe(
+      `${origin}/auth/password/forgot`,
+    );
+    expect(apiTarget(origin, ["auth", "password", "reset"], "")?.toString()).toBe(
+      `${origin}/auth/password/reset`,
+    );
+    expect(apiTarget(origin, ["auth", "password", "change"], "")?.toString()).toBe(
+      `${origin}/auth/password/change`,
+    );
+    expect(apiTarget(origin, ["auth", "email", "send-verification"], "")?.toString()).toBe(
+      `${origin}/auth/email/send-verification`,
+    );
+    expect(apiTarget(origin, ["auth", "email", "verify"], "")?.toString()).toBe(
+      `${origin}/auth/email/verify`,
+    );
+  });
+
+  it("validates email and password rules consistently on the client", async () => {
+    const { isValidEmailInput, normalizeTimezoneInput, validatePasswordInput } = await import(
+      "./auth-validation"
+    );
+    expect(isValidEmailInput("owner@studio.com")).toBe(true);
+    expect(isValidEmailInput("  USER+tag@EXAMPLE.in  ")).toBe(true);
+    expect(isValidEmailInput("not-an-email")).toBe(false);
+    expect(isValidEmailInput("@studio.com")).toBe(false);
+    expect(validatePasswordInput("short")).toBe("Password must be at least 8 characters.");
+    expect(validatePasswordInput("a".repeat(129))).toBe("Password must be 128 characters or fewer.");
+    expect(validatePasswordInput("correcthorse99")).toBeNull();
+    expect(normalizeTimezoneInput("Asia/Calcutta")).toBe("Asia/Kolkata");
+    expect(normalizeTimezoneInput("Europe/Kiev")).toBe("Europe/Kyiv");
+    expect(normalizeTimezoneInput("")).toBe("Asia/Kolkata");
   });
 });

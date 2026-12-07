@@ -3,7 +3,7 @@ import type { Metadata } from "next";
 import { NotAllowed } from "@/components/not-allowed";
 import { Travels } from "@/components/travel";
 import { Page, PageHeader } from "@/components/ui";
-import { getMe, getSummary, getThread } from "@/lib/api-server";
+import { getMe, getSummary, getThread, listTemplates } from "@/lib/api-server";
 import { formatPhone } from "@/lib/format";
 import type { ChatMessage } from "@/lib/types";
 
@@ -23,12 +23,21 @@ const STATUS: Record<ChatMessage["status"], string> = {
   failed: "Not delivered",
 };
 
+function failedReason(code: number | null): string | null {
+  if (code === null) return null;
+  if (code === 402) return "Out of WhatsApp credits — top up on Inbox or Studio";
+  if (code === 190) return "WhatsApp token expired — reconnect on Studio settings";
+  if (code === 131026) return "Number is not registered on WhatsApp";
+  if (code === 131047) return "24-hour reply window closed — send an approved template";
+  return `Error ${code}`;
+}
+
 export default async function ThreadPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const me = await getMe();
   const studio = me.studio!;
   if (!studio.capabilities.includes("use_inbox")) return <NotAllowed what="the inbox" />;
-  const [thread, summary] = await Promise.all([getThread(id), getSummary()]);
+  const [thread, summary, templates] = await Promise.all([getThread(id), getSummary(), listTemplates()]);
   const who = whoIs(thread);
 
   // Messages grouped under the day they were sent, in the studio's time.
@@ -73,10 +82,35 @@ export default async function ThreadPage({ params }: { params: Promise<{ id: str
               {d.messages.map((m) => (
                 <li key={m.id} className="bubble" data-from={m.direction === "in" ? "them" : m.author === "bot" ? "bot" : "us"}>
                   <p className="m-0 whitespace-pre-wrap break-words">{m.body}</p>
+                  {m.media_id ? (
+                    m.media_mime?.startsWith("image/") ? (
+                      <a href={`/api/inbox/media/${m.id}`} target="_blank" rel="noreferrer" className="mt-2 block">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={`/api/inbox/media/${m.id}`}
+                          alt={m.media_filename ?? "Photo attachment"}
+                          className="max-h-64 max-w-full rounded-lg border border-(--line) object-contain"
+                        />
+                      </a>
+                    ) : m.media_mime?.startsWith("audio/") ? (
+                      <audio controls preload="none" src={`/api/inbox/media/${m.id}`} className="mt-2 max-w-full" />
+                    ) : m.media_mime === "video/mp4" ? (
+                      <video controls preload="none" src={`/api/inbox/media/${m.id}`} className="mt-2 max-h-64 max-w-full rounded-lg" />
+                    ) : (
+                      <a
+                        href={`/api/inbox/media/${m.id}`}
+                        className="mt-2 inline-flex items-center gap-2 rounded-lg border border-(--line-strong) px-3 py-1.5 text-sm font-medium underline"
+                        download={m.media_filename ?? "attachment"}
+                      >
+                        {m.media_filename ?? "Download attachment"}
+                      </a>
+                    )
+                  ) : null}
                   <p className="bubble-meta m-0">
                     {m.direction === "out" ? `${m.author === "bot" ? "Bot" : (m.staff_name ?? "Team")} · ` : ""}
                     {m.at_time}
                     {STATUS[m.status] ? ` · ${STATUS[m.status]}` : ""}
+                    {m.status === "failed" && failedReason(m.error_code) ? ` (${failedReason(m.error_code)})` : ""}
                   </p>
                 </li>
               ))}
@@ -85,7 +119,7 @@ export default async function ThreadPage({ params }: { params: Promise<{ id: str
         ))}
       </section>
 
-      <ReplyForm id={thread.id} canReply={thread.can_reply} who={who} />
+      <ReplyForm id={thread.id} canReply={thread.can_reply} who={who} templates={templates} />
     </Page>
   );
 }

@@ -68,6 +68,28 @@ pub fn rupees(paise: i64) -> String {
     }
 }
 
+/// Ensure an OAuth `redirect_uri` stays strictly on a configured dashboard origin.
+pub fn oauth_redirect_uri(redirect_uri: &str, allowed_origins: &[String]) -> Result<String> {
+    let trimmed = redirect_uri.trim();
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|_| Error::Invalid("Invalid redirect URI.".into()))?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err(Error::Invalid(
+            "Redirect URI must use http or https.".into(),
+        ));
+    }
+    let origin = parsed.origin().ascii_serialization();
+    if !allowed_origins
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&origin))
+    {
+        return Err(Error::Invalid(
+            "Redirect URI must belong to this dashboard origin.".into(),
+        ));
+    }
+    Ok(parsed.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -19,6 +19,8 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderName, Method};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use axum_extra::extract::cookie::CookieJar;
+use sqlx::PgPool;
 
 use crate::error::ApiError;
 use crate::AppState;
@@ -39,6 +41,10 @@ pub struct SecurityConfig {
     pub code_requests_per_window: u32,
     /// Requests per IP per window for `POST /auth/verify`.
     pub verify_requests_per_window: u32,
+    /// Requests per IP per window for `POST /onboarding/signup`.
+    pub signup_requests_per_window: u32,
+    /// Requests per IP per window for `POST /public/leads/{slug}`.
+    pub lead_requests_per_window: u32,
     pub window: Duration,
 }
 
@@ -49,6 +55,8 @@ impl Default for SecurityConfig {
             client_ip_header: None,
             code_requests_per_window: 10,
             verify_requests_per_window: 30,
+            signup_requests_per_window: 10,
+            lead_requests_per_window: 30,
             window: Duration::from_secs(10 * 60),
         }
     }
@@ -145,6 +153,51 @@ impl RateLimiter {
         entry.1 = entry.1.saturating_add(1);
         entry.1 <= max
     }
+
+    /// Distributed fixed-window counter backed by Postgres (`platform.rate_limits`).
+    /// Falls back to the in-process counter only if the database check fails.
+    pub async fn hit_pg(&self, pool: &PgPool, ip: IpAddr, bucket: &'static str, max: u32) -> bool {
+        let secs = self.window.as_secs_f64().max(1.0);
+        let res: Result<i32, sqlx::Error> = sqlx::query_scalar(
+            "INSERT INTO platform.rate_limits (bucket, client_key, window_started_at, hits)
+             VALUES ($1, $2, now(), 1)
+             ON CONFLICT (bucket, client_key) DO UPDATE
+                SET window_started_at = CASE
+                      WHEN platform.rate_limits.window_started_at <= now() - make_interval(secs => $3)
+                      THEN now()
+                      ELSE platform.rate_limits.window_started_at
+                    END,
+                    hits = CASE
+                      WHEN platform.rate_limits.window_started_at <= now() - make_interval(secs => $3)
+                      THEN 1
+                      ELSE platform.rate_limits.hits + 1
+                    END
+             RETURNING hits",
+        )
+        .bind(bucket)
+        .bind(ip.to_string())
+        .bind(secs)
+        .fetch_one(pool)
+        .await;
+        match res {
+            Ok(hits) => u32::try_from(hits).is_ok_and(|h| h <= max),
+            Err(_) => self.hit(ip, bucket, max),
+        }
+    }
+}
+
+async fn enforce_limit(
+    state: &AppState,
+    req: Request,
+    next: Next,
+    bucket: &'static str,
+    limit: u32,
+) -> Response {
+    let ip = client_ip(state, &req);
+    if !state.limiter.hit_pg(&state.pool, ip, bucket, limit).await {
+        return ApiError::RateLimited.into_response();
+    }
+    next.run(req).await
 }
 
 pub async fn limit_code_requests(
@@ -152,14 +205,14 @@ pub async fn limit_code_requests(
     req: Request,
     next: Next,
 ) -> Response {
-    let ip = client_ip(&state, &req);
-    if !state
-        .limiter
-        .hit(ip, "auth_code", state.security.code_requests_per_window)
-    {
-        return ApiError::RateLimited.into_response();
-    }
-    next.run(req).await
+    enforce_limit(
+        &state,
+        req,
+        next,
+        "auth_code",
+        state.security.code_requests_per_window,
+    )
+    .await
 }
 
 pub async fn limit_verify_requests(
@@ -167,13 +220,100 @@ pub async fn limit_verify_requests(
     req: Request,
     next: Next,
 ) -> Response {
-    let ip = client_ip(&state, &req);
-    if !state
-        .limiter
-        .hit(ip, "auth_verify", state.security.verify_requests_per_window)
+    enforce_limit(
+        &state,
+        req,
+        next,
+        "auth_verify",
+        state.security.verify_requests_per_window,
+    )
+    .await
+}
+
+pub async fn limit_signup_requests(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    enforce_limit(
+        &state,
+        req,
+        next,
+        "onboarding_signup",
+        state.security.signup_requests_per_window,
+    )
+    .await
+}
+
+pub async fn limit_public_lead_requests(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    enforce_limit(
+        &state,
+        req,
+        next,
+        "public_lead",
+        state.security.lead_requests_per_window,
+    )
+    .await
+}
+
+fn allows_write_without_active_subscription(path: &str) -> bool {
+    path == "/healthz"
+        || path == "/onboarding/signup"
+        || path == "/billing"
+        || path.starts_with("/billing/")
+        || path.starts_with("/auth/")
+        || path.starts_with("/public/")
+        || path.starts_with("/messaging/wallet/")
+        || path.starts_with("/webhooks/")
+}
+
+/// Block mutating workspace actions with `402 payment_required` once a trial
+/// expires or subscription becomes past due / cancelled, while keeping reads,
+/// auth, public inquiry forms, and billing recovery routes open.
+pub async fn subscription_write_guard(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) || allows_write_without_active_subscription(req.uri().path())
     {
-        return ApiError::RateLimited.into_response();
+        return next.run(req).await;
     }
+
+    let jar = CookieJar::from_headers(req.headers());
+    let Some(token) = jar.get(state.session_cookie_name()).map(|c| c.value()) else {
+        return next.run(req).await;
+    };
+
+    let session = match ncrm_core::auth::session_from_token(&state.pool, token).await {
+        Ok(Some(s)) => s,
+        Ok(None) => return next.run(req).await,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let Some(ctx) = (match ncrm_core::auth::staff_context(&state.pool, &session).await {
+        Ok(c) => c,
+        Err(e) => return ApiError::from(e).into_response(),
+    }) else {
+        return next.run(req).await;
+    };
+
+    let mut tx = match ncrm_core::db::TenantTx::begin(&state.pool, ctx.org_id).await {
+        Ok(tx) => tx,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let check = ncrm_core::billing::require_active(&mut tx).await;
+    let _ = tx.rollback().await;
+    if let Err(err) = check {
+        return ApiError::from(err).into_response();
+    }
+
     next.run(req).await
 }
 

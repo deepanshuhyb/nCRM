@@ -13,6 +13,10 @@
 use anyhow::{bail, Context};
 use ncrm_core::access::Actor;
 use ncrm_core::attendance::{self, AttendanceStatus, DayQuery, Mark, Marks};
+use ncrm_core::auth::{
+    self, DEFAULT_TEMP_TEST_EMAIL, DEFAULT_TEMP_TEST_OWNER_NAME, DEFAULT_TEMP_TEST_PASSWORD,
+    DEFAULT_TEMP_TEST_PHONE,
+};
 use ncrm_core::batches::{self, NewBatch, Slot};
 use ncrm_core::branches::{self, NewBranch};
 use ncrm_core::credits::{self, GiveCredits, SellPack};
@@ -74,9 +78,13 @@ async fn main() -> anyhow::Result<()> {
         .fetch_one(tx.conn())
         .await?;
         tx.commit().await?;
+        ensure_dev_temp_owner(&pool, org.id).await?;
         println!(
             "Rhythm House already exists. {phone} can sign in as {}.",
             if already { "before" } else { "a new owner" }
+        );
+        println!(
+            "Temporary dev/test password login (remove before prod): {DEFAULT_TEMP_TEST_EMAIL} (or {DEFAULT_TEMP_TEST_PHONE}) / {DEFAULT_TEMP_TEST_PASSWORD}"
         );
         let me = Actor {
             staff_id: owner.0,
@@ -126,6 +134,9 @@ async fn main() -> anyhow::Result<()> {
         .await?;
         team.insert(who.split(' ').next().unwrap_or(who).to_string(), s.id);
     }
+
+    // Seeded demo studio uses three branches and Pro integrations.
+    ncrm_core::billing::subscribe_test_mode(&mut tx, me, "pro").await?;
 
     let mut branch = std::collections::HashMap::new();
     for (n, address) in [
@@ -289,6 +300,7 @@ async fn main() -> anyhow::Result<()> {
                 room_id: Some(room[r]),
                 instructor_id: Some(team[who]),
                 capacity: cap,
+                drop_in_capacity: None,
                 starts_on: Some(today - Duration::days(60)),
                 ends_on: None,
                 slots: days
@@ -418,6 +430,7 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     tx.commit().await?;
+    ensure_dev_temp_owner(&pool, org.id).await?;
     history(&pool, org.id, me).await?;
     entered_when_they_joined(&pool, org.id).await?;
 
@@ -426,6 +439,54 @@ async fn main() -> anyhow::Result<()> {
         kids.len()
     );
     println!("Sign in at the dashboard with {phone}. The code is printed in the API's output.");
+    println!(
+        "Temporary dev/test password login (remove before prod): {DEFAULT_TEMP_TEST_EMAIL} (or {DEFAULT_TEMP_TEST_PHONE}) / {DEFAULT_TEMP_TEST_PASSWORD}"
+    );
+    Ok(())
+}
+
+/// Ensure the temporary dev/test owner exists in Rhythm House so local testers can
+/// sign in immediately with email/phone + password (see docs/TEMP_TEST_CREDENTIALS.md).
+async fn ensure_dev_temp_owner(pool: &sqlx::PgPool, org_id: Uuid) -> anyhow::Result<()> {
+    let mut tx = TenantTx::begin(pool, org_id).await?;
+    let existing: Option<(Uuid, StaffRole, bool, Option<String>)> =
+        sqlx::query_as("SELECT id, role, active, email FROM staff WHERE phone = $1")
+            .bind(DEFAULT_TEMP_TEST_PHONE)
+            .fetch_optional(tx.conn())
+            .await?;
+    match existing {
+        Some((id, StaffRole::Owner, true, email)) => {
+            if email.as_deref() != Some(DEFAULT_TEMP_TEST_EMAIL) {
+                staff::set_email(&mut tx, id, Some(DEFAULT_TEMP_TEST_EMAIL)).await?;
+            }
+        }
+        Some(_) => {
+            tx.commit().await?;
+            println!("Skipping temporary dev/test account: {DEFAULT_TEMP_TEST_PHONE} already exists with another role/state.");
+            return Ok(());
+        }
+        None => {
+            let s = staff::create(
+                &mut tx,
+                person(
+                    DEFAULT_TEMP_TEST_OWNER_NAME,
+                    DEFAULT_TEMP_TEST_PHONE,
+                    StaffRole::Owner,
+                ),
+            )
+            .await?;
+            staff::set_email(&mut tx, s.id, Some(DEFAULT_TEMP_TEST_EMAIL)).await?;
+        }
+    }
+    tx.commit().await?;
+    auth::upsert_temp_account_credentials(
+        pool,
+        DEFAULT_TEMP_TEST_PHONE,
+        DEFAULT_TEMP_TEST_EMAIL,
+        DEFAULT_TEMP_TEST_PASSWORD,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
 }
 

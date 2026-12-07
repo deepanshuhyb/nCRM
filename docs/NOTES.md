@@ -16,6 +16,72 @@ Template:
 
 ---
 
+## 2026-12-08: Env-gated temporary test credentials (remove before prod)
+
+**Context:** QA and staging testers needed a known temporary Email/Phone + Password login without manually running `ncrm-admin` or registering via OTP first, while keeping production locked down by default and keeping `/sign-in` UI clean.
+
+**What wasn't obvious:**
+- Auto-seeding a fixed phone/email unconditionally on startup would create an active default backdoor in production.
+- Even when gated behind `ENABLE_TEMP_TEST_ACCOUNT=true`, blindly upserting into an existing `platform.accounts` row or pre-existing studio could overwrite a real user's password or inject an owner into a real tenant if a slug/phone/email collided.
+
+**What we did:**
+- Added `TempTestAccountConfig` (`ENABLE_TEMP_TEST_ACCOUNT=false` by default) and `auth::ensure_temp_test_account` in `crates/ncrm-core/src/auth.rs`, called only when explicitly opted in at `ncrm-api` startup and also wired for local dev in `ncrm-dev-seed`.
+- Protected bootstrap with a transaction advisory lock, conflict refusals if the target email/phone/studio belongs to someone else or was deactivated, `password` redaction in `Debug`, zero credential logging, and full removal steps in `docs/TEMP_TEST_CREDENTIALS.md`.
+
+**Consequences:** Production keeps `ENABLE_TEMP_TEST_ACCOUNT=false` and remains closed unless explicitly enabled. We **must** delete the temporary account code, env flags, DB rows, and `docs/TEMP_TEST_CREDENTIALS.md` before production cutover.
+
+## 2026-12-08: Google OAuth PKCE with single-use signup tickets
+
+**Context:** Added "Continue with Google" sign-in and studio onboarding alongside email/password auth.
+
+**What wasn't obvious:**
+- Putting unverified Google profile params (`?email=...&name=...`) in a client redirect would let an attacker forge any email as "Google verified" during `/onboarding/signup`. And hitting `/api/auth/google/callback` via 302 redirects through the Next.js BFF gateway would require exposing `Location` headers in `/api/[...path]`.
+- Returning an HTML page at `/auth/google/callback` that scrubs query params (`history.replaceState(null, ...)`) and posts `{ code, state, redirect_uri }` to `/api/auth/google/exchange` keeps all API traffic JSON-only with the origin CSRF guard and `HttpOnly` cookie pass-through.
+
+**Consequences:** Returning/invited staff matched by `google_sub` or verified `email` sign in immediately; brand-new users receive a short-lived single-use `platform.google_signup_tokens` ticket so `/sign-up` locks the verified email without requiring a password.
+
+## 2026-12-07: Email + password auth and safe recovery links
+
+**Context:** OTP-only sign-in creates onboarding friction unless WhatsApp credentials are configured on day one. We needed full `Email or Phone + Password` auth, email verification, password reset, and optional OTP fallback.
+
+**What wasn't obvious:**
+- Linking email/password directly to `staff` rows wasn't enough because one person (phone) can belong to multiple studios; credentials live on platform-level `platform.accounts` (keyed by canonical `phone`, with unique lowercase `email` and `email_verified_at`), mirroring how `staff` already authenticates once across studios.
+- Allowing a second signup or invite with the same phone+email without checking first can either hijack an unverified passwordless phone account or orphan a half-provisioned studio. `onboarding::signup` prechecks `auth::precheck_signup_account` before `orgs::provision`, and `hire` never overwrites an existing account's password/verified email.
+- Using `ring::pbkdf2` (`PBKDF2_HMAC_SHA256`, 600,000 rounds) and `lettre` configured with `tokio1-rustls` + `ring` + `webpki-roots` avoids `aws-lc-rs`/CMake and native OpenSSL issues on slim Docker builds.
+
+**Consequences:** Verification/reset links always derive their origin from `ALLOWED_ORIGINS.first()` (never the request `Host` header), and token queries are stripped via `history.replaceState(null, "", ...)` on mount in recovery pages.
+
+## 2026-12-07: Agent37 VM edge gateway and isolated Cloudflare Tunnel IP trust
+
+**Context:** Preparing `ncrm` for deployment onto an Agent37 Linux VM (`type: "vm"`) with a placeholder HTTPS URL (`*.agent37.app`) first and a Cloudflare Tunnel custom domain later, without modifying Rust or Next.js application security code.
+
+**What wasn't obvious:**
+- Existing `deploy/nginx.conf` terminates TLS itself and redirects all HTTP on port `80` (`return 301 https://$host$request_uri`), which causes an infinite redirect loop behind an upstream TLS terminator (Agent37 Public Port or Cloudflare Tunnel), and proxies to `127.0.0.1` instead of Docker service names (`api:8080`, `web:3000`).
+- Accepting `CF-Connecting-IP` on a host-bound port lets anyone who can reach that port spoof rate-limit buckets, yet `ncrm-api` trusts `X-Real-IP` via the Next.js BFF (`FORWARDED_REQUEST_HEADERS`).
+- Using `str.lstrip("./")` when normalizing archive paths turns `".env"` into `"env"`, which silently bypasses a `basename.startswith(".env.")` check.
+
+**What we did:**
+- Added `deploy/docker-compose.edge.yml` + `deploy/nginx-edge.conf` as a Compose overlay keeping `deploy/nginx.conf` untouched for bare VPS installs. The container exposes port `80` (`EDGE_PORT` `8088`) using `X-Real-IP $remote_addr` only, and keeps port `8888` internal to the Docker bridge so only the `--profile tunnel` `cloudflared` container forwards `$http_cf_connecting_ip`.
+- Added `deploy/agent37_deploy.py` (`deploy/agent37-deploy.sh`) with `PurePosixPath` path sanitization, secret refusal/redaction tests (`deploy/test_agent37_deploy.py`), sequential image builds + best-effort swap for 4 GB VMs, and `$HOME/ncrm` unpacking.
+
+**Consequences:** Switching from the placeholder `*.agent37.app` URL to a custom Cloudflare domain only requires adding `PUBLIC_ORIGIN_OVERRIDE` and `CLOUDFLARE_TUNNEL_TOKEN` to `deploy/.env.agent37` and re-running `./deploy/agent37-deploy.sh`. Live Agent37 provisioning and Docker builds still await the operator supplying `AGENT37_API_KEY`.
+
+## 2026-11-27: Merging duplicate contacts without dropping active links or breaking primary uniqueness
+
+**Context:** Phase 1 added contact renaming, contact merging (`POST /contacts/{id}/merge`), importing students directly into a `Class`/`Plan`, and `ncrm-admin studio create`.
+
+**What wasn't obvious:**
+- `ncrm_app` had no `DELETE` on `contacts`. Simply running `GRANT DELETE ON contacts TO ncrm_app` would let a bug cascade-delete `student_contacts` links (since `student_contacts` has `ON DELETE CASCADE`).
+- Two duplicate contacts can both be linked to the **same** student — e.g. Mom's old number (`is_primary = true`) and Mom's new number (`is_primary = false`). Updating `contact_id` naively hits the primary key `(org_id, student_id, contact_id)` or the partial unique index `student_contacts_one_primary`.
+- Spreadsheet `import` supports 3-year-old `joined_on` dates, whereas `enrollments::enroll` enforces `starts_on` within ±366 days of today.
+
+**What we did:**
+- Migration 0010 adds a `BEFORE DELETE` trigger (`contacts_delete_only_unlinked`) refusing deletion by `ncrm_app` whenever any `student_contacts` row still points to the contact, while leaving DB-owner cascades untouched.
+- `students::merge_contacts` locks both contacts in UUID order, deletes overlapping `source` links before promoting `keep` to `is_primary = true` (when `source` was primary and `keep` wasn't), moves non-overlapping links, then deletes the now-unlinked source contact.
+- Imported class enrollments start `today` (`starts_on: None`) and check cumulative class capacity across rows during `preview` before locking the batch in `commit`.
+
+**Consequences:** `ncrm_app` can clean up merged duplicate contacts without risking accidental deletion of live parent records.
+
 ## 2026-11-23: A studio can't choose its own WhatsApp number
 
 **Context:** each studio gets its own WhatsApp number. An incoming

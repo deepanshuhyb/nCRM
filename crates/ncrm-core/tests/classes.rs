@@ -73,6 +73,13 @@ async fn studio(pool: &PgPool, slug: &str) -> Studio {
     )
     .await
     .unwrap();
+    sqlx::query(
+        "UPDATE subscriptions SET plan_code = 'growth', status = 'active' WHERE org_id = $1",
+    )
+    .bind(org.id)
+    .execute(tx.conn())
+    .await
+    .unwrap();
     let north = branches::create(&mut tx, branch("North")).await.unwrap();
     let south = branches::create(&mut tx, branch("South")).await.unwrap();
     let studio_a = rooms::create(
@@ -129,6 +136,7 @@ fn class(s: &Studio, name: &str, slots: Vec<Slot>) -> NewBatch {
         room_id: Some(s.studio_a.id),
         instructor_id: Some(s.teacher.id),
         capacity: None,
+        drop_in_capacity: None,
         starts_on: None,
         ends_on: None,
         slots,
@@ -144,6 +152,7 @@ fn edit_of(d: &batches::BatchDetail) -> BatchEdit {
         room_id: b.room_id,
         instructor_id: b.instructor_id,
         capacity: b.capacity,
+        drop_in_capacity: b.drop_in_capacity,
         starts_on: b.starts_on,
         ends_on: b.ends_on,
         active: b.active,

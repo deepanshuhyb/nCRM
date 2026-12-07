@@ -107,4 +107,58 @@ async fn reports_follow_the_role(pool: PgPool) {
     ] {
         assert_eq!(get(path, who).await.status, StatusCode::NOT_FOUND);
     }
+
+    // Phase 5: custom range, safe CSV download headers, and morning summary settings.
+    let range = get(
+        "/reports/range?from=2026-11-01&to=2026-11-10".into(),
+        owner.clone(),
+    )
+    .await;
+    assert_eq!(range.status, StatusCode::OK, "{:?}", range.json);
+    assert_eq!(range.json["days"].as_array().unwrap().len(), 10);
+    assert!(range.json["collection"].is_object());
+    let desk_range = get(
+        "/reports/range?from=2026-11-01&to=2026-11-10".into(),
+        desk.clone(),
+    )
+    .await;
+    assert_eq!(desk_range.json["collection"], Value::Null);
+
+    let att_csv = get(
+        "/reports/export?kind=attendance&from=2026-11-01&to=2026-11-10".into(),
+        desk.clone(),
+    )
+    .await;
+    assert_eq!(att_csv.status, StatusCode::OK);
+    assert!(att_csv
+        .headers
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/csv"));
+    assert!(att_csv
+        .headers
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("attachment"));
+    assert_eq!(
+        get("/reports/export?kind=payments".into(), desk.clone())
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+
+    let set_ms = app
+        .call(
+            Method::PUT,
+            "/reports/morning-summary",
+            Some(json!({ "enabled": true })),
+            Some(&owner),
+        )
+        .await;
+    assert_eq!(set_ms.status, StatusCode::OK, "{:?}", set_ms.json);
+    assert_eq!(set_ms.json["enabled"], true);
 }

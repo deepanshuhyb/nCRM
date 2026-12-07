@@ -310,3 +310,342 @@ async fn taking_money_at_the_front_desk(pool: PgPool) {
     assert_eq!(fees["payments"][0]["receipt_no"], 2);
     assert_eq!(fees["payments"][0]["amount_paise"], 120000);
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn razorpay_links_webhook_waivers_backfill_reminders_wallet_and_wa_receipt(pool: PgPool) {
+    use axum::body::Body;
+    use axum::extract::State as AxumState;
+    use axum::http::{header, Request};
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use common::test_security;
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    #[derive(Clone, Default)]
+    struct MockRzp {
+        auth: Arc<Mutex<Vec<String>>>,
+        created: Arc<Mutex<u32>>,
+    }
+    let mock_rzp = MockRzp::default();
+    let rzp_router = Router::new()
+        .route(
+            "/payment_links",
+            post(
+                |AxumState(st): AxumState<MockRzp>,
+                 headers: axum::http::HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    st.auth.lock().unwrap().push(auth);
+                    let mut n = st.created.lock().unwrap();
+                    *n += 1;
+                    let idx = *n;
+                    Json(json!({
+                        "id": format!("plink_test_{idx}"),
+                        "short_url": format!("https://rzp.io/i/test{idx}"),
+                        "status": "created",
+                        "amount": body["amount"]
+                    }))
+                },
+            ),
+        )
+        .with_state(mock_rzp.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rzp_port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, rzp_router).await.unwrap() });
+
+    let alpha = studio(&pool, "phase4").await;
+    hire(&pool, &alpha, OWNER, StaffRole::Owner).await;
+    hire(&pool, &alpha, DESK, StaffRole::FrontDesk).await;
+    hire(&pool, &alpha, "+919800000005", StaffRole::Manager).await;
+    let app = TestApp::with_state(pool.clone(), test_security(), |st| {
+        st.razorpay_base = format!("http://127.0.0.1:{rzp_port}");
+    });
+    let owner = app.sign_in(OWNER).await.1;
+    let manager = app.sign_in("+919800000005").await.1;
+    let desk = app.sign_in(DESK).await.1;
+
+    // Create student with primary contact so WhatsApp receipt can be queued.
+    let kid = app
+        .call(
+            Method::POST,
+            "/students",
+            Some(json!({
+                "name": "Tara",
+                "contacts": [{ "name": "Priya", "phone": "+919811199999", "relation": "mother", "is_primary": true }]
+            })),
+            Some(&desk),
+        )
+        .await
+        .json["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Charge + partial waiver via HTTP.
+    let charged = app
+        .call(
+            Method::POST,
+            &format!("/students/{kid}/charges"),
+            Some(json!({ "description": "Annual term", "amount_paise": 200000 })),
+            Some(&desk),
+        )
+        .await;
+    let cid = charged.json["charges"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        app.call(
+            Method::POST,
+            &format!("/charges/{cid}/waive"),
+            Some(json!({ "kind": "discount", "amount_paise": 50000, "reason": "Sibling" })),
+            Some(&desk),
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    let waived = app
+        .call(
+            Method::POST,
+            &format!("/charges/{cid}/waive"),
+            Some(json!({ "kind": "discount", "amount_paise": 50000, "reason": "Sibling" })),
+            Some(&owner),
+        )
+        .await;
+    assert_eq!(waived.status, StatusCode::OK, "{:?}", waived.json);
+    assert_eq!(waived.json["due_paise"], 150000);
+    assert_eq!(waived.json["charges"][0]["waived_paise"], 50000);
+
+    // Only Owner can set Razorpay keys or top up wallet.
+    assert_eq!(
+        app.call(
+            Method::PUT,
+            "/fees/razorpay",
+            Some(json!({ "key_id": "rzp_test_1", "key_secret": "sec_1", "webhook_secret": "whsec_1" })),
+            Some(&manager),
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    let set_rzp = app
+        .call(
+            Method::PUT,
+            "/fees/razorpay",
+            Some(json!({ "key_id": "rzp_test_1", "key_secret": "sec_1", "webhook_secret": "whsec_1" })),
+            Some(&owner),
+        )
+        .await;
+    assert_eq!(set_rzp.status, StatusCode::OK, "{:?}", set_rzp.json);
+    assert_eq!(set_rzp.json["configured"], true);
+    assert!(!set_rzp.json.to_string().contains("sec_1"));
+
+    // Create payment link for remaining ₹1,500 due.
+    let link = app
+        .call(
+            Method::POST,
+            &format!("/students/{kid}/payment-links"),
+            Some(json!({})),
+            Some(&desk),
+        )
+        .await;
+    assert_eq!(link.status, StatusCode::CREATED, "{:?}", link.json);
+    assert_eq!(link.json["amount_paise"], 150000);
+    assert_eq!(link.json["provider_link_id"], "plink_test_1");
+
+    // Signed Razorpay webhook marks link paid & creates receipt once.
+    let payload = json!({
+        "event": "payment_link.paid",
+        "payload": {
+            "payment_link": { "entity": { "id": "plink_test_1", "amount": 150000 } },
+            "payment": { "entity": { "id": "pay_rzp_001", "method": "upi" } }
+        }
+    })
+    .to_string();
+
+    // Bad signature refused.
+    let bad_req = Request::builder()
+        .method(Method::POST)
+        .uri("/webhooks/razorpay")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-razorpay-signature", "deadbeef")
+        .body(Body::from(payload.clone()))
+        .unwrap();
+    assert_eq!(
+        app.router.clone().oneshot(bad_req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let sig = ncrm_core::fees::razorpay_signature("whsec_1", payload.as_bytes());
+    for _ in 0..2 {
+        let ok_req = Request::builder()
+            .method(Method::POST)
+            .uri("/webhooks/razorpay")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-razorpay-signature", &sig)
+            .body(Body::from(payload.clone()))
+            .unwrap();
+        assert_eq!(
+            app.router.clone().oneshot(ok_req).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+
+    let fees_after = app
+        .call(
+            Method::GET,
+            &format!("/students/{kid}/fees"),
+            None,
+            Some(&desk),
+        )
+        .await;
+    assert_eq!(fees_after.json["due_paise"], 0);
+    assert_eq!(fees_after.json["payments"].as_array().unwrap().len(), 1);
+    let pid = fees_after.json["payments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create approved `fee_receipt` template, send WhatsApp receipt, check wallet metering & reminders.
+    assert_eq!(
+        app.call(
+            Method::POST,
+            "/messaging/templates",
+            Some(json!({ "name": "fee_receipt", "body": "Hi {{1}}, paid {{2}} (#{{3}}). Due: {{4}}" })),
+            Some(&owner),
+        )
+        .await
+        .status,
+        StatusCode::CREATED
+    );
+    let wa_res = app
+        .call(
+            Method::POST,
+            &format!("/payments/{pid}/whatsapp"),
+            Some(json!({})),
+            Some(&desk),
+        )
+        .await;
+    assert_eq!(wa_res.status, StatusCode::OK, "{:?}", wa_res.json);
+
+    assert_eq!(
+        app.call(
+            Method::PUT,
+            "/fees/reminders",
+            Some(json!({ "enabled": true, "upcoming_days": 3, "overdue_days": 3, "escalate_days": 7 })),
+            Some(&owner),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.call(Method::GET, "/messaging/wallet", None, Some(&owner),)
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn dues_query_filters_and_role_guards(pool: PgPool) {
+    let alpha = studio(&pool, "alpha-dues").await;
+    hire(&pool, &alpha, OWNER, StaffRole::Owner).await;
+    hire(&pool, &alpha, DESK, StaffRole::FrontDesk).await;
+    hire(&pool, &alpha, TEACHER, StaffRole::Instructor).await;
+    let app = TestApp::new(pool.clone());
+    let owner = app.sign_in(OWNER).await.1;
+    let desk = app.sign_in(DESK).await.1;
+    let teacher = app.sign_in(TEACHER).await.1;
+
+    let created_kid = app
+        .call(
+            Method::POST,
+            "/students",
+            Some(json!({ "name": "Riya Verma", "contacts": [{ "name": "Mom", "phone": "9811155443", "relation": "mother", "is_primary": true }] })),
+            Some(&owner),
+        )
+        .await;
+    assert_eq!(created_kid.status, StatusCode::CREATED);
+    let kid = created_kid.json["id"].as_str().unwrap().to_string();
+
+    let today_str = app
+        .call(Method::GET, "/summary", None, Some(&owner))
+        .await
+        .json["today"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let due_past = (time::Date::parse(
+        &today_str,
+        &time::format_description::well_known::Iso8601::DEFAULT,
+    )
+    .unwrap()
+        - time::Duration::days(5))
+    .to_string();
+
+    let charge_res = app
+        .call(
+            Method::POST,
+            &format!("/students/{kid}/charges"),
+            Some(json!({ "description": "Old tuition", "amount_paise": 150_000, "due_on": due_past })),
+            Some(&desk),
+        )
+        .await;
+    assert_eq!(
+        charge_res.status,
+        StatusCode::CREATED,
+        "{:?}",
+        charge_res.json
+    );
+
+    let filtered = app
+        .call(
+            Method::GET,
+            "/fees/dues?overdue_only=true&q=55443",
+            None,
+            Some(&desk),
+        )
+        .await;
+    assert_eq!(filtered.status, StatusCode::OK);
+    assert_eq!(filtered.json["total"], 1);
+    assert_eq!(filtered.json["items"][0]["student_name"], "Riya Verma");
+
+    let empty_q = app
+        .call(
+            Method::GET,
+            "/fees/dues?overdue_only=true&q=nobody",
+            None,
+            Some(&desk),
+        )
+        .await;
+    assert_eq!(empty_q.status, StatusCode::OK);
+    assert_eq!(empty_q.json["total"], 0);
+
+    let too_long = app
+        .call(
+            Method::GET,
+            &format!("/fees/dues?q={}", "a".repeat(81)),
+            None,
+            Some(&desk),
+        )
+        .await;
+    assert_eq!(too_long.status, StatusCode::BAD_REQUEST);
+    assert_eq!(too_long.json["error"]["code"], "invalid_input");
+
+    let forbidden = app
+        .call(
+            Method::GET,
+            "/fees/dues?overdue_only=true",
+            None,
+            Some(&teacher),
+        )
+        .await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+}

@@ -31,6 +31,7 @@ pub struct Staff {
     /// `None` means the person works across all branches.
     pub branch_id: Option<Uuid>,
     pub phone: String,
+    pub email: Option<String>,
     pub name: String,
     pub role: StaffRole,
     pub active: bool,
@@ -47,7 +48,7 @@ pub struct NewStaff {
     pub branch_id: Option<Uuid>,
 }
 
-const COLUMNS: &str = "id, org_id, branch_id, phone, name, role, active, created_at";
+const COLUMNS: &str = "id, org_id, branch_id, phone, email, name, role, active, created_at";
 
 pub async fn create(tx: &mut TenantTx, new: NewStaff) -> Result<Staff> {
     let org_id = tx.org_id();
@@ -236,6 +237,22 @@ fn validate_name(name: &str) -> Result<()> {
         return Err(Error::Invalid("Names must be 1 to 120 characters.".into()));
     }
     Ok(())
+}
+
+/// Set or clear a studio staff member's work email inside studio scope.
+pub async fn set_email(tx: &mut TenantTx, id: Uuid, email: Option<&str>) -> Result<Staff> {
+    let clean = match email.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(crate::auth::normalize_email(raw)?),
+        None => None,
+    };
+    let staff = sqlx::query_as::<_, Staff>(sqlx::AssertSqlSafe(format!(
+        "UPDATE staff SET email = $2 WHERE id = $1 RETURNING {COLUMNS}"
+    )))
+    .bind(id)
+    .bind(clean)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(staff)
 }
 
 /// The staff member with this phone number in the current studio, if any.

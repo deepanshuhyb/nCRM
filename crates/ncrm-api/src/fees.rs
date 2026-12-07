@@ -10,13 +10,23 @@ use axum::Json;
 use ncrm_core::access::Capability;
 use ncrm_core::db::TenantTx;
 use ncrm_core::fees::{
-    self, Dues, DuesQuery, FeeSettings, FeesSummary, NewCharge, NewPayment, Payments,
-    PaymentsQuery, Receipt, StudentFees, Void,
+    self, BackfillRequest, BackfillResult, Dues, DuesQuery, FeeSettings, FeesSummary, NewCharge,
+    NewPayment, NewPaymentLink, PaymentLink, Payments, PaymentsQuery, RazorpaySettings,
+    RazorpaySettingsEdit, Receipt, ReminderOverview, ReminderSettings, SendReceiptResult,
+    StudentFees, Void, WaiveCharge,
 };
+use serde::Deserialize;
 
 use crate::error::ApiError;
 use crate::extract::{parse_id, Body, Params, Staff};
+use crate::inbox::send_soon;
 use crate::AppState;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SendReceiptBody {
+    #[serde(default)]
+    pub template_id: Option<uuid::Uuid>,
+}
 
 /// `GET /fees/summary`
 pub async fn summary(
@@ -44,7 +54,7 @@ pub async fn set_settings(
     Ok(Json(summary))
 }
 
-/// `GET /fees/dues?branch_id=&limit=&offset=`
+/// `GET /fees/dues?branch_id=&q=&overdue_only=&limit=&offset=`
 pub async fn dues(
     State(state): State<AppState>,
     who: Staff,
@@ -156,4 +166,122 @@ pub async fn record_payment(
     let receipt = fees::record_payment(&mut tx, who.actor(), id, body).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(receipt)))
+}
+
+/// `POST /charges/{id}/waive`: record a discount or partial waiver.
+pub async fn waive_charge(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+    Body(body): Body<WaiveCharge>,
+) -> Result<Json<StudentFees>, ApiError> {
+    who.require(Capability::AdjustFees)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let fees = fees::waive_charge(&mut tx, who.actor(), id, body).await?;
+    tx.commit().await?;
+    Ok(Json(fees))
+}
+
+/// `POST /fees/backfill`: create monthly charges for earlier months.
+pub async fn backfill(
+    State(state): State<AppState>,
+    who: Staff,
+    Body(body): Body<BackfillRequest>,
+) -> Result<Json<BackfillResult>, ApiError> {
+    who.require(Capability::ManageClasses)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let res = fees::backfill_months(&mut tx, who.actor(), body).await?;
+    tx.commit().await?;
+    Ok(Json(res))
+}
+
+/// `POST /payments/{id}/whatsapp`: send a receipt on WhatsApp.
+pub async fn send_whatsapp_receipt(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+    Body(body): Body<SendReceiptBody>,
+) -> Result<Json<SendReceiptResult>, ApiError> {
+    who.require(Capability::ManageFees)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let res = fees::send_receipt_whatsapp(&mut tx, who.actor(), id, body.template_id).await?;
+    tx.commit().await?;
+    send_soon(&state, who.0.org_id);
+    Ok(Json(res))
+}
+
+/// `GET /fees/razorpay`
+pub async fn razorpay_settings(
+    State(state): State<AppState>,
+    who: Staff,
+) -> Result<Json<RazorpaySettings>, ApiError> {
+    who.require(Capability::ManageFees)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let res = fees::razorpay_settings(&mut tx, who.actor()).await?;
+    tx.commit().await?;
+    Ok(Json(res))
+}
+
+/// `PUT /fees/razorpay`
+pub async fn set_razorpay_settings(
+    State(state): State<AppState>,
+    who: Staff,
+    Body(body): Body<RazorpaySettingsEdit>,
+) -> Result<Json<RazorpaySettings>, ApiError> {
+    who.require(Capability::ManageBilling)?;
+    let key = state.auth.encryption_key();
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let res = fees::set_razorpay_settings(&mut tx, who.actor(), &key, body).await?;
+    tx.commit().await?;
+    Ok(Json(res))
+}
+
+/// `POST /students/{id}/payment-links`
+pub async fn create_payment_link(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+    Body(body): Body<NewPaymentLink>,
+) -> Result<(StatusCode, Json<PaymentLink>), ApiError> {
+    who.require(Capability::ManageFees)?;
+    let id = parse_id(&id)?;
+    let key = state.auth.encryption_key();
+    let link = fees::create_payment_link(
+        &state.pool,
+        who.0.org_id,
+        who.actor(),
+        &key,
+        &state.razorpay_base,
+        id,
+        body,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(link)))
+}
+
+/// `GET /fees/reminders`
+pub async fn reminders(
+    State(state): State<AppState>,
+    who: Staff,
+) -> Result<Json<ReminderOverview>, ApiError> {
+    who.require(Capability::ManageFees)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let ov = fees::reminder_overview(&mut tx, who.actor()).await?;
+    tx.commit().await?;
+    Ok(Json(ov))
+}
+
+/// `PUT /fees/reminders`
+pub async fn set_reminders(
+    State(state): State<AppState>,
+    who: Staff,
+    Body(body): Body<ReminderSettings>,
+) -> Result<Json<ReminderOverview>, ApiError> {
+    who.require(Capability::ManageClasses)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let ov = fees::set_reminder_settings(&mut tx, who.actor(), body).await?;
+    tx.commit().await?;
+    Ok(Json(ov))
 }

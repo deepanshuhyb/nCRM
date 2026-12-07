@@ -28,6 +28,153 @@ use serde_json::json;
 /// `WHATSAPP_API_BASE` when Meta retires this one.
 pub const DEFAULT_API_BASE: &str = "https://graph.facebook.com/v21.0";
 
+/// OAuth settings for Meta Embedded Signup (`META_APP_ID` + `WHATSAPP_APP_SECRET`).
+#[derive(Clone)]
+pub struct MetaOAuthConfig {
+    pub app_id: String,
+    pub app_secret: String,
+    pub api_base: String,
+}
+
+impl fmt::Debug for MetaOAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetaOAuthConfig")
+            .field("app_id", &self.app_id)
+            .field("app_secret", &"<hidden>")
+            .field("api_base", &self.api_base)
+            .finish()
+    }
+}
+
+impl MetaOAuthConfig {
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
+        let var = |name: &str| {
+            get(name)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let Some(app_id) = var("META_APP_ID") else {
+            return Ok(None);
+        };
+        let Some(app_secret) = var("WHATSAPP_APP_SECRET").or_else(|| var("META_APP_SECRET")) else {
+            return Err("META_APP_ID is set but WHATSAPP_APP_SECRET is not".into());
+        };
+        let api_base = var("WHATSAPP_API_BASE").unwrap_or_else(|| DEFAULT_API_BASE.to_string());
+        if !(api_base.starts_with("https://") || api_base.starts_with("http://127.0.0.1")) {
+            return Err("WHATSAPP_API_BASE must be an https address".into());
+        }
+        Ok(Some(Self {
+            app_id,
+            app_secret,
+            api_base: api_base.trim_end_matches('/').to_string(),
+        }))
+    }
+
+    pub fn auth_url(&self, redirect_uri: &str, csrf_state: &str) -> Result<String, SendError> {
+        let mut url =
+            reqwest::Url::parse("https://www.facebook.com/v21.0/dialog/oauth").map_err(|_| {
+                SendError::Refused {
+                    status: 400,
+                    code: None,
+                }
+            })?;
+        url.query_pairs_mut()
+            .append_pair("client_id", &self.app_id)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("state", csrf_state)
+            .append_pair(
+                "scope",
+                "whatsapp_business_management,whatsapp_business_messaging,leads_retrieval",
+            )
+            .append_pair("response_type", "code");
+        Ok(url.into())
+    }
+
+    pub fn validate_redirect_uri(
+        redirect_uri: &str,
+        allowed_origins: &[String],
+    ) -> Result<String, &'static str> {
+        crate::validate::oauth_redirect_uri(redirect_uri, allowed_origins)
+            .map_err(|_| "Redirect URI must belong to this dashboard origin.")
+    }
+
+    pub fn random_state() -> String {
+        use rand::RngExt;
+        let bytes: [u8; 16] = rand::rng().random();
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub async fn exchange_code(
+        &self,
+        code: &str,
+        redirect_uri: Option<&str>,
+    ) -> Result<String, SendError> {
+        let trimmed = code.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 1024
+            || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(SendError::Refused {
+                status: 400,
+                code: None,
+            });
+        }
+        let endpoint = format!("{}/oauth/access_token", self.api_base);
+        let mut url = reqwest::Url::parse(&endpoint).map_err(|_| SendError::Refused {
+            status: 400,
+            code: None,
+        })?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair("client_id", &self.app_id)
+                .append_pair("client_secret", &self.app_secret)
+                .append_pair("code", trimmed);
+            if let Some(redir) = redirect_uri.filter(|s| !s.trim().is_empty()) {
+                pairs.append_pair("redirect_uri", redir.trim());
+            }
+        }
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| SendError::Unreachable)?;
+        let resp = http
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| SendError::Unreachable)?;
+        let status = resp.status();
+        let body = resp.json::<serde_json::Value>().await.ok();
+        if !status.is_success() {
+            let code = body.and_then(|v| v.get("error")?.get("code")?.as_i64());
+            return Err(SendError::Refused {
+                status: status.as_u16(),
+                code,
+            });
+        }
+        let token = body
+            .as_ref()
+            .and_then(|v| v.get("access_token")?.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(SendError::Refused {
+                status: 502,
+                code: None,
+            })?;
+        Ok(token.to_string())
+    }
+}
+
+/// Extracted Lead Ads fields from Meta Graph API `GET /{leadgen_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MetaLeadFields {
+    pub full_name: Option<String>,
+    pub phone_number: Option<String>,
+    pub campaign_name: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct WhatsAppConfig {
     /// Where the API lives. Overridden in tests to point at a stand-in.
@@ -151,6 +298,110 @@ impl WhatsApp {
         }
     }
 
+    /// Reuse this client's connection pool & API base with a studio-specific token.
+    pub fn with_token(&self, token: impl Into<String>) -> Self {
+        let mut cfg = (*self.config).clone();
+        cfg.token = token.into();
+        WhatsApp {
+            http: self.http.clone(),
+            config: Arc::new(cfg),
+        }
+    }
+
+    /// Fetch Lead Ads form submission fields from Meta Graph API (`GET /{leadgen_id}`).
+    pub async fn fetch_lead(&self, leadgen_id: &str) -> Result<MetaLeadFields, SendError> {
+        let clean = leadgen_id.trim();
+        if clean.is_empty()
+            || clean.len() > 120
+            || !clean
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(SendError::Refused {
+                status: 400,
+                code: None,
+            });
+        }
+        let endpoint = format!("{}/{}", self.config.api_base, clean);
+        let mut url = reqwest::Url::parse(&endpoint).map_err(|_| SendError::Refused {
+            status: 400,
+            code: None,
+        })?;
+        url.query_pairs_mut()
+            .append_pair("fields", "field_data,campaign_name");
+        let resp = self
+            .http
+            .get(url)
+            .bearer_auth(&self.config.token)
+            .send()
+            .await
+            .map_err(|_| SendError::Unreachable)?;
+        let status = resp.status();
+        let body = resp.json::<serde_json::Value>().await.ok();
+        if !status.is_success() {
+            let code = body.and_then(|v| v.get("error")?.get("code")?.as_i64());
+            return Err(SendError::Refused {
+                status: status.as_u16(),
+                code,
+            });
+        }
+        let Some(json) = body else {
+            return Err(SendError::Unreachable);
+        };
+        let mut out = MetaLeadFields {
+            campaign_name: json
+                .get("campaign_name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            ..MetaLeadFields::default()
+        };
+        let mut first_name = None::<String>;
+        let mut last_name = None::<String>;
+        for entry in json
+            .get("field_data")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let key = entry
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let val = entry
+                .get("values")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let Some(v) = val else {
+                continue;
+            };
+            match key.as_str() {
+                "full_name" | "name" => out.full_name = Some(v),
+                "first_name" => first_name = Some(v),
+                "last_name" => last_name = Some(v),
+                "phone_number" | "phone" | "mobile" | "whatsapp" => out.phone_number = Some(v),
+                "campaign_name" | "style" | "interested_style" if out.campaign_name.is_none() => {
+                    out.campaign_name = Some(v);
+                }
+                _ => {}
+            }
+        }
+        if out.full_name.is_none() {
+            out.full_name = match (first_name, last_name) {
+                (Some(f), Some(l)) => Some(format!("{f} {l}")),
+                (Some(f), None) => Some(f),
+                (None, Some(l)) => Some(l),
+                (None, None) => None,
+            };
+        }
+        Ok(out)
+    }
+
     /// Send a sign-in code to `phone` (international format, `+91…`).
     pub async fn send_sign_in_code(&self, phone: &str, code: &str) -> Result<(), SendError> {
         let body = json!({
@@ -202,9 +453,28 @@ impl WhatsApp {
         template: &str,
         params: &[String],
     ) -> Result<String, SendError> {
+        self.send_template_lang(
+            from_number_id,
+            phone,
+            template,
+            &self.config.template_lang,
+            params,
+        )
+        .await
+    }
+
+    /// Send an approved template using an explicit language code.
+    pub async fn send_template_lang(
+        &self,
+        from_number_id: &str,
+        phone: &str,
+        template: &str,
+        language: &str,
+        params: &[String],
+    ) -> Result<String, SendError> {
         let mut spec = json!({
             "name": template,
-            "language": { "code": self.config.template_lang },
+            "language": { "code": language },
         });
         if !params.is_empty() {
             let filled: Vec<_> = params
@@ -220,6 +490,96 @@ impl WhatsApp {
             "template": spec
         });
         self.post(from_number_id, &body).await
+    }
+
+    /// Fetch media bytes from Meta Graph API (`GET /{media_id}` -> `GET url`),
+    /// capping size at 16 MiB and refusing untrusted redirects or non-HTTPS URLs.
+    pub async fn download_media(&self, media_id: &str) -> Result<MediaDownload, SendError> {
+        if media_id.is_empty()
+            || media_id.len() > 200
+            || !media_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(SendError::Refused {
+                status: 400,
+                code: None,
+            });
+        }
+        let meta_url = format!("{}/{}", self.config.api_base, media_id);
+        let meta_resp = self
+            .http
+            .get(meta_url)
+            .bearer_auth(&self.config.token)
+            .send()
+            .await
+            .map_err(|_| SendError::Unreachable)?;
+        if !meta_resp.status().is_success() {
+            return Err(SendError::Refused {
+                status: meta_resp.status().as_u16(),
+                code: None,
+            });
+        }
+        let meta: serde_json::Value = meta_resp.json().await.map_err(|_| SendError::Unreachable)?;
+        let dl_url = meta
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|u| {
+                !u.contains('@')
+                    && !u.contains(char::is_whitespace)
+                    && !u.contains("169.254.")
+                    && (u.starts_with("https://")
+                        || (self.config.api_base.starts_with("http://127.0.0.1")
+                            && u.starts_with(&format!("{}/", self.config.api_base))))
+            })
+            .ok_or(SendError::Refused {
+                status: 502,
+                code: None,
+            })?;
+        let resp = self
+            .http
+            .get(dl_url)
+            .bearer_auth(&self.config.token)
+            .send()
+            .await
+            .map_err(|_| SendError::Unreachable)?;
+        if !resp.status().is_success() {
+            return Err(SendError::Refused {
+                status: resp.status().as_u16(),
+                code: None,
+            });
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_MEDIA_BYTES as u64)
+        {
+            return Err(SendError::Refused {
+                status: 413,
+                code: None,
+            });
+        }
+        let header_mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
+        let meta_mime = meta
+            .get("mime_type")
+            .and_then(|v| v.as_str())
+            .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
+        let bytes = resp.bytes().await.map_err(|_| SendError::Unreachable)?;
+        if bytes.len() > MAX_MEDIA_BYTES {
+            return Err(SendError::Refused {
+                status: 413,
+                code: None,
+            });
+        }
+        Ok(MediaDownload {
+            bytes: bytes.to_vec(),
+            mime_type: meta_mime
+                .or(header_mime)
+                .unwrap_or_else(|| "application/octet-stream".into()),
+        })
     }
 
     /// One call to `/{number id}/messages`. On success, WhatsApp's id for
@@ -369,6 +729,23 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+const MAX_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+
+/// Media attachment carried on an inbound WhatsApp webhook message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboundMedia {
+    pub wa_media_id: String,
+    pub mime_type: Option<String>,
+    pub filename: Option<String>,
+}
+
+/// Binary media fetched from Meta Graph API.
+#[derive(Debug, Clone)]
+pub struct MediaDownload {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+}
+
 /// One thing in a webhook delivery that we act on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebhookEvent {
@@ -381,6 +758,7 @@ pub enum WebhookEvent {
         wa_message_id: String,
         text: String,
         profile_name: Option<String>,
+        media: Option<InboundMedia>,
     },
     /// News about a message we sent.
     Status {
@@ -452,20 +830,56 @@ pub fn parse_webhook(body: &serde_json::Value) -> Vec<WebhookEvent> {
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
             };
-            // Text as typed; for a tapped button, what the button said;
-            // for anything else, a note so staff know something arrived.
+            let media = if matches!(kind, "image" | "audio" | "voice" | "video" | "document") {
+                at(&[kind, "id"])
+                    .filter(|mid| {
+                        !mid.is_empty()
+                            && mid.len() <= 200
+                            && mid
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    })
+                    .map(|wa_media_id| {
+                        let filename = at(&[kind, "filename"]).and_then(|name| {
+                            let clean: String = name
+                                .rsplit(['/', '\\'])
+                                .next()
+                                .unwrap_or(&name)
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(160)
+                                .collect();
+                            (!clean.is_empty()).then_some(clean)
+                        });
+                        InboundMedia {
+                            wa_media_id,
+                            mime_type: at(&[kind, "mime_type"])
+                                .map(|s| s.chars().take(120).collect()),
+                            filename,
+                        }
+                    })
+            } else {
+                None
+            };
+            // Text as typed; caption if present on media; for a tapped button, what it said;
+            // otherwise a short readable description.
             let text = match kind {
                 "text" => at(&["text", "body"]),
                 "button" => at(&["button", "text"]),
                 "interactive" => at(&["interactive", "button_reply", "title"])
                     .or_else(|| at(&["interactive", "list_reply", "title"])),
+                "image" | "video" | "document" => at(&[kind, "caption"]),
                 _ => None,
             }
             .unwrap_or_else(|| match kind {
-                "image" => "(sent a photo, which can't be shown here yet)".into(),
-                "audio" => "(sent a voice message, which can't be played here yet)".into(),
-                "video" => "(sent a video, which can't be shown here yet)".into(),
-                "document" => "(sent a document, which can't be opened here yet)".into(),
+                "image" => "(photo)".into(),
+                "audio" | "voice" => "(voice message)".into(),
+                "video" => "(video)".into(),
+                "document" => media
+                    .as_ref()
+                    .and_then(|md| md.filename.as_deref())
+                    .map(|f| format!("(document: {f})"))
+                    .unwrap_or_else(|| "(document)".into()),
                 "location" => "(sent a location)".into(),
                 "sticker" => "(sent a sticker)".into(),
                 _ => "(sent something that can't be shown here yet)".into(),
@@ -476,6 +890,7 @@ pub fn parse_webhook(body: &serde_json::Value) -> Vec<WebhookEvent> {
                 wa_message_id: id.to_string(),
                 text,
                 profile_name: name_of(from),
+                media,
             });
         }
         for s in value
@@ -694,9 +1109,17 @@ mod tests {
                 wa_message_id: "wamid.A".into(),
                 text: "Hi".into(),
                 profile_name: Some("Meena".into()),
+                media: None,
             }
         );
-        assert!(matches!(&events[1], WebhookEvent::Message { text, .. } if text.contains("photo")));
+        assert!(matches!(
+            &events[1],
+            WebhookEvent::Message {
+                text,
+                media: Some(InboundMedia { wa_media_id, .. }),
+                ..
+            } if text.contains("photo") && wa_media_id == "x"
+        ));
         assert!(matches!(&events[2], WebhookEvent::Message { text, .. } if text == "Fees due"));
         assert_eq!(
             events[4],

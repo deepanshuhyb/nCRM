@@ -13,8 +13,9 @@
 use std::time::Duration;
 
 use anyhow::Context;
+use ncrm_core::auth::AuthConfig;
 use ncrm_core::whatsapp::{MessageSender, WhatsApp, WhatsAppConfig};
-use ncrm_core::{db, jobs};
+use ncrm_core::{db, integrations, jobs};
 
 /// Seconds between checks of the WhatsApp outbox.
 const OUTBOX_SECS: u64 = 20;
@@ -39,6 +40,14 @@ async fn main() -> anyhow::Result<()> {
         Some(config) => MessageSender::Cloud(WhatsApp::new(config)),
         None => MessageSender::Test,
     };
+    let webhook_key = std::env::var("AUTH_SECRET")
+        .ok()
+        .map(|s| s.trim().as_bytes().to_vec())
+        .filter(|b| !b.is_empty())
+        .map(AuthConfig::new)
+        .transpose()
+        .map_err(|why| anyhow::anyhow!("AUTH_SECRET: {why}"))?
+        .map(|a| a.encryption_key());
     let pool = db::connect(&database_url, 3)
         .await
         .context("could not connect to the database")?;
@@ -59,42 +68,60 @@ async fn main() -> anyhow::Result<()> {
     let mut stop = std::pin::pin!(shutdown());
     loop {
         tokio::select! {
-            _ = timer.tick() => match jobs::housekeeping(&pool).await {
-                Ok(done) => {
-                    for (org_id, why) in &done.failed {
-                        tracing::error!(%org_id, why, "upkeep failed for a studio");
-                    }
-                    tracing::info!(
-                        studios = done.studios,
-                        fees_created = done.fees_created,
-                        codes_removed = done.cleanup.codes,
-                        sessions_removed = done.cleanup.sessions,
-                        failed = done.failed.len(),
-                        "housekeeping pass finished"
-                    );
-                }
-                // Usually the database being away for a moment; try again
-                // on the next tick.
-                Err(err) => tracing::error!(%err, "housekeeping pass failed"),
-            },
-            _ = outbox.tick() => match jobs::send_messages(&pool, &sender).await {
-                Ok(done) => {
-                    for (org_id, why) in &done.errors {
-                        tracing::error!(%org_id, why, "could not send a studio's messages");
-                    }
-                    // Quiet when there was nothing to do.
-                    if done.studios > 0 {
+            _ = timer.tick() => {
+                match jobs::housekeeping(&pool).await {
+                    Ok(done) => {
+                        for (org_id, why) in &done.failed {
+                            tracing::error!(%org_id, why, "upkeep failed for a studio");
+                        }
                         tracing::info!(
                             studios = done.studios,
-                            sent = done.sent,
-                            failed = done.failed,
-                            retrying = done.retrying,
-                            "outbox pass finished"
+                            fees_created = done.fees_created,
+                            codes_removed = done.cleanup.codes,
+                            sessions_removed = done.cleanup.sessions,
+                            failed = done.failed.len(),
+                            "housekeeping pass finished"
                         );
                     }
+                    // Usually the database being away for a moment; try again
+                    // on the next tick.
+                    Err(err) => tracing::error!(%err, "housekeeping pass failed"),
                 }
-                Err(err) => tracing::error!(%err, "outbox pass failed"),
-            },
+                if let Err(err) = jobs::send_morning_summaries(&pool).await {
+                    tracing::error!(%err, "morning summary pass failed");
+                }
+            }
+            _ = outbox.tick() => {
+                match jobs::send_messages_with_key(
+                    &pool,
+                    &sender,
+                    webhook_key.as_ref().map(|k| k.as_slice()),
+                )
+                .await
+                {
+                    Ok(done) => {
+                        for (org_id, why) in &done.errors {
+                            tracing::error!(%org_id, why, "could not send a studio's messages");
+                        }
+                        // Quiet when there was nothing to do.
+                        if done.studios > 0 {
+                            tracing::info!(
+                                studios = done.studios,
+                                sent = done.sent,
+                                failed = done.failed,
+                                retrying = done.retrying,
+                                "outbox pass finished"
+                            );
+                        }
+                    }
+                    Err(err) => tracing::error!(%err, "outbox pass failed"),
+                }
+                if let Some(ref key) = webhook_key {
+                    if let Err(err) = integrations::deliver_pending_webhooks(&pool, key, false).await {
+                        tracing::error!(%err, "webhook delivery pass failed");
+                    }
+                }
+            }
             _ = &mut stop => break,
         }
     }

@@ -91,6 +91,7 @@ export function ImportFlow({ branches, today }: { branches: { id: string; name: 
           {result.added} {result.added === 1 ? "student" : "students"} added
         </h2>
         <p className="soft m-0">
+          {result.enrolled > 0 ? `Put ${result.enrolled} in their classes. ` : ""}
           {result.skipped === 0 ? "Every row was added." : `${result.skipped} ${result.skipped === 1 ? "row was" : "rows were"} skipped, as the preview showed.`}
         </p>
         <div className="flex flex-wrap gap-2">
@@ -281,6 +282,12 @@ export function ImportFlow({ branches, today }: { branches: { id: string; name: 
                     </span>
                     <span className="flex flex-wrap items-center gap-2 text-[13px]">
                       <span className="soft">{r.branch_name ?? "No branch"}</span>
+                      {r.class_name ? (
+                        <span className="tag tag-quiet">
+                          {r.class_name}
+                          {r.plan_name ? ` · ${r.plan_name}` : ""}
+                        </span>
+                      ) : null}
                       <span className="soft">Joined {formatDate(r.joined_on)}</span>
                       <BackdatedPill date={r.joined_on} enteredOn={today} />
                     </span>

@@ -230,11 +230,19 @@ pub async fn enroll(
 /// Take a student out of a class from today. Returns the student's classes.
 pub async fn end(tx: &mut TenantTx, actor: Actor, id: Uuid) -> Result<Vec<StudentEnrollment>> {
     actor.require(Capability::ManageStudents)?;
-    let (student_id, ended_on): (Uuid, Option<Date>) =
-        sqlx::query_as("SELECT student_id, ended_on FROM enrollments WHERE id = $1 FOR UPDATE")
+    let (student_id, batch_id, ended_on): (Uuid, Uuid, Option<Date>) =
+        sqlx::query_as("SELECT student_id, batch_id, ended_on FROM enrollments WHERE id = $1")
             .bind(id)
             .fetch_one(tx.conn())
             .await?;
+    let _: Uuid = sqlx::query_scalar("SELECT id FROM batches WHERE id = $1 FOR UPDATE")
+        .bind(batch_id)
+        .fetch_one(tx.conn())
+        .await?;
+    let _: Uuid = sqlx::query_scalar("SELECT id FROM enrollments WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_one(tx.conn())
+        .await?;
     if ended_on.is_some() {
         return Err(Error::Conflict("They've already left that class.".into()));
     }
@@ -245,6 +253,23 @@ pub async fn end(tx: &mut TenantTx, actor: Actor, id: Uuid) -> Result<Vec<Studen
         .bind(today)
         .execute(tx.conn())
         .await?;
+
+    let sessions: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT s.id FROM sessions s
+          WHERE s.batch_id = $1 AND s.status = 'scheduled' AND s.on_date >= $2
+            AND EXISTS (
+                SELECT 1 FROM session_bookings sb
+                 WHERE sb.org_id = s.org_id AND sb.session_id = s.id AND sb.status = 'waitlisted'
+            )
+          ORDER BY s.on_date, s.starts_at, s.id",
+    )
+    .bind(batch_id)
+    .bind(today)
+    .fetch_all(tx.conn())
+    .await?;
+    for sid in sessions {
+        crate::attendance::promote_waitlist_for_locked_batch(tx, actor, sid).await?;
+    }
 
     audit::record(
         tx,

@@ -38,7 +38,26 @@ services:
       RUN_MIGRATIONS: "1"
       AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET in deploy/.env}
       ALLOWED_ORIGINS: ${PUBLIC_ORIGIN:?set PUBLIC_ORIGIN in deploy/.env}
+      ALLOW_SELF_SERVE_SIGNUP: ${ALLOW_SELF_SERVE_SIGNUP:-true}
+      # TEMPORARY — REMOVE BEFORE PRODUCTION (see docs/TEMP_TEST_CREDENTIALS.md).
+      ENABLE_TEMP_TEST_ACCOUNT: ${ENABLE_TEMP_TEST_ACCOUNT:-false}
+      TEMP_TEST_STUDIO_SLUG: ${TEMP_TEST_STUDIO_SLUG:-}
+      TEMP_TEST_STUDIO_NAME: ${TEMP_TEST_STUDIO_NAME:-}
+      TEMP_TEST_OWNER_NAME: ${TEMP_TEST_OWNER_NAME:-}
+      TEMP_TEST_PHONE: ${TEMP_TEST_PHONE:-}
+      TEMP_TEST_EMAIL: ${TEMP_TEST_EMAIL:-}
+      TEMP_TEST_PASSWORD: ${TEMP_TEST_PASSWORD:-}
       CODE_SENDER: ${CODE_SENDER:-log}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-log}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+      CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_TLS: ${SMTP_TLS:-starttls}
       # Empty values mean "WhatsApp is off".
       WHATSAPP_TOKEN: ${WHATSAPP_TOKEN:-}
       WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
@@ -47,9 +66,19 @@ services:
       # Incoming WhatsApp messages. Both empty means the webhook is closed.
       WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN:-}
       WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET:-}
+      META_APP_ID: ${META_APP_ID:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       # The bot's AI mode. Empty means a bot set to AI answers with the menu.
       AI_API_KEY: ${AI_API_KEY:-}
       AI_MODEL: ${AI_MODEL:-}
+      BILLING_PROVIDER: ${BILLING_PROVIDER:-test}
+      BILLING_WEBHOOK_SECRET: ${BILLING_WEBHOOK_SECRET:-}
+      PLATFORM_RAZORPAY_KEY_ID: ${PLATFORM_RAZORPAY_KEY_ID:-}
+      PLATFORM_RAZORPAY_KEY_SECRET: ${PLATFORM_RAZORPAY_KEY_SECRET:-}
+      PLATFORM_RZP_PLAN_STARTER: ${PLATFORM_RZP_PLAN_STARTER:-}
+      PLATFORM_RZP_PLAN_GROWTH: ${PLATFORM_RZP_PLAN_GROWTH:-}
+      PLATFORM_RZP_PLAN_PRO: ${PLATFORM_RZP_PLAN_PRO:-}
       # nginx sets this header to the visitor's address; nothing else can
       # reach the API, so it can be trusted for rate limits.
       CLIENT_IP_HEADER: x-real-ip
@@ -68,8 +97,17 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    healthcheck:
+      # Shares Dockerfile.api, whose default HEALTHCHECK probes the HTTP API.
+      # ncrm-worker is a background loop without an HTTP listener.
+      test: ["CMD-SHELL", "grep -qx ncrm-worker /proc/1/comm"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     environment:
       DATABASE_URL: postgres://ncrm:${POSTGRES_PASSWORD}@postgres:5432/ncrm
+      AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET in deploy/.env}
       WORKER_INTERVAL_SECS: ${WORKER_INTERVAL_SECS:-300}
       # The worker re-sends WhatsApp messages the API couldn't, so it needs
       # the same sending settings.

@@ -43,7 +43,15 @@ pub struct TenantTx {
 impl TenantTx {
     /// Begin a transaction scoped to `org_id`.
     pub async fn begin(pool: &PgPool, org_id: Uuid) -> Result<Self> {
-        let mut tx = pool.begin().await?;
+        let tx = pool.begin().await?;
+        Self::from_owner_tx(tx, org_id).await
+    }
+
+    /// Lock an existing database-owner transaction to `org_id` via `ncrm_app` RLS.
+    pub(crate) async fn from_owner_tx(
+        mut tx: Transaction<'static, Postgres>,
+        org_id: Uuid,
+    ) -> Result<Self> {
         // SET LOCAL and set_config(..., true) both end with the transaction,
         // so nothing leaks to the next user of this pooled connection.
         sqlx::query("SET LOCAL ROLE ncrm_app")

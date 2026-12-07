@@ -11,6 +11,7 @@ use ncrm_core::access::Capability;
 use ncrm_core::batches::{self, BatchDetail, BatchEdit, BatchSummary, ListQuery, NewBatch};
 use ncrm_core::db::TenantTx;
 use ncrm_core::rooms::{self, NewRoom, Room, RoomEdit};
+use serde::Deserialize;
 
 use crate::error::ApiError;
 use crate::extract::{parse_id, Body, Params, Staff};
@@ -98,17 +99,26 @@ pub async fn get(
     Ok(Json(detail))
 }
 
+#[derive(Deserialize)]
+pub struct ApiBatchEdit {
+    #[serde(flatten)]
+    pub edit: BatchEdit,
+    #[serde(default)]
+    pub version: Option<i32>,
+}
+
 /// `PUT /batches/{id}`
 pub async fn update(
     State(state): State<AppState>,
     who: Staff,
     Path(id): Path<String>,
-    Body(body): Body<BatchEdit>,
+    Body(body): Body<ApiBatchEdit>,
 ) -> Result<Json<BatchDetail>, ApiError> {
     who.require(Capability::ManageClasses)?;
     let id = parse_id(&id)?;
     let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
-    let detail = batches::update(&mut tx, who.actor(), id, body).await?;
+    let detail =
+        batches::update_with_version(&mut tx, who.actor(), id, body.edit, body.version).await?;
     tx.commit().await?;
     Ok(Json(detail))
 }

@@ -18,6 +18,8 @@ COLUMNS = [
     ("Date of birth", 15, date(2015, 3, 4)),
     ("Joined on", 15, date(2024, 4, 3)),
     ("Branch", 18, "Hauz Khas"),
+    ("Class", 22, ""),
+    ("Plan", 20, ""),
     ("Notes", 34, "Shy at first; loves Bollywood"),
 ]
 
@@ -51,6 +53,7 @@ lines = [
     "Contact name and Relation: whose number it is. Leave them empty for an adult's own number.",
     "Dates as DD/MM/YYYY. Joined on can be in the past; empty means the day you import.",
     "Branch must match a branch name in ncrm; otherwise the branch you choose when importing is used.",
+    "Class (optional): puts the student into that class. Plan (optional): a monthly plan name, or leave empty for class credits.",
     "You can also use your own sheet: columns like Student name, Mobile, Mother's phone, Father's phone, DOB and Date of joining are recognised.",
     "Delete the example row before importing, or ncrm will add Aarav Sharma too.",
 ]

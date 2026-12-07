@@ -8,16 +8,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::State;
-use axum::http::{HeaderMap, Method, Request, StatusCode};
-use axum::routing::post;
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use common::{hire, studio, test_security, TestApp};
+use common::{branch, hire, studio, test_security, TestApp};
 use ncrm_core::bot::{Ai, AiConfig};
 use ncrm_core::db::{TenantTx, MIGRATOR};
 use ncrm_core::orgs::Organization;
 use ncrm_core::staff::StaffRole;
-use ncrm_core::whatsapp::WebhookConfig;
+use ncrm_core::whatsapp::{MessageSender, WebhookConfig, WhatsApp, WhatsAppConfig};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -588,4 +588,263 @@ async fn the_ai_answers_from_the_senders_own_facts_and_the_menu_covers_for_it(po
     assert!(system.contains("not in the studio's records"));
     // (The customer's own words are in `messages`, not in what we know.)
     assert!(!system.contains("Aarav") && !system.contains("Zoya") && !system.contains('₹'));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn inbound_media_proxy_ai_provider_switch_and_bounded_actions(pool: PgPool) {
+    let org = seeded(&pool, "media", NUMBER_ID).await;
+    let _other = seeded(&pool, "neighbour-m", "999000222").await;
+    branch(&pool, &org, "North").await;
+    let north_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM branches WHERE org_id = $1 LIMIT 1")
+            .bind(org.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Spin up a mock Meta Graph server for media metadata + bytes, and a mock OpenAI provider.
+    #[derive(Clone, Default)]
+    struct MockOpenAi {
+        auth: Arc<Mutex<Vec<String>>>,
+        reply: Arc<Mutex<String>>,
+    }
+    let openai = MockOpenAi::default();
+    let openai_router = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post({
+                |State(st): State<MockOpenAi>, headers: HeaderMap, Json(_): Json<Value>| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    st.auth.lock().unwrap().push(auth);
+                    let txt = st.reply.lock().unwrap().clone();
+                    Json(json!({ "choices": [{ "message": { "content": txt } }] }))
+                }
+            }),
+        )
+        .with_state(openai.clone());
+    let o_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let o_port = o_l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(o_l, openai_router).await.unwrap() });
+
+    let m_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let m_port = m_l.local_addr().unwrap().port();
+    let media_base = format!("http://127.0.0.1:{m_port}");
+    let media_base_inner = media_base.clone();
+    let meta_router = Router::new()
+        .route(
+            "/{id}",
+            get(move |Path(id): Path<String>| {
+                let b = media_base_inner.clone();
+                async move {
+                    Json(json!({
+                        "url": format!("{b}/dl/{id}"),
+                        "mime_type": if id == "doc1" { "application/pdf" } else { "image/png" },
+                        "file_size": 12
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/dl/{id}",
+            get(|Path(id): Path<String>| async move {
+                (
+                    [(
+                        header::CONTENT_TYPE,
+                        if id == "doc1" {
+                            "application/pdf"
+                        } else {
+                            "image/png"
+                        },
+                    )],
+                    vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4],
+                )
+            }),
+        );
+    tokio::spawn(async move { axum::serve(m_l, meta_router).await.unwrap() });
+
+    let wa_cfg = WhatsAppConfig::from_vars(|k| match k {
+        "WHATSAPP_TOKEN" => Some("meta-token".into()),
+        "WHATSAPP_PHONE_NUMBER_ID" => Some(NUMBER_ID.into()),
+        "WHATSAPP_VERIFY_TOKEN" => Some("a-long-verify-token-123".into()),
+        "WHATSAPP_APP_SECRET" => Some("0123456789abcdef0123456789abcdef".into()),
+        "WHATSAPP_API_BASE" => Some(media_base.clone()),
+        _ => None,
+    })
+    .unwrap()
+    .unwrap();
+    let app = TestApp::with_state(pool.clone(), test_security(), |state| {
+        state.webhook = Some(Arc::new(hook()));
+        state.messages = MessageSender::Cloud(WhatsApp::new(wa_cfg));
+        state.allow_loopback_ai_base = true;
+    });
+
+    // 1. Inbound WhatsApp image + document deliveries store media metadata.
+    let img = json!({ "object": "whatsapp_business_account", "entry": [{ "id": "1", "changes": [{
+    "field": "messages", "value": {
+        "metadata": { "phone_number_id": NUMBER_ID },
+        "contacts": [{ "profile": { "name": "Meena" }, "wa_id": PARENT }],
+        "messages": [
+            { "from": PARENT, "id": "wamid.img1", "type": "image", "image": { "id": "img1", "mime_type": "image/png", "caption": "Fee receipt" } },
+            { "from": PARENT, "id": "wamid.doc1", "type": "document", "document": { "id": "doc1", "mime_type": "application/pdf", "filename": "form.pdf" } }
+        ]
+    }}]}]});
+    assert_eq!(deliver(&app, &img, None).await, StatusCode::OK);
+
+    let (_, desk) = app.sign_in(&phone(DESK, "media")).await;
+    let (_, owner) = app.sign_in(&phone(OWNER, "media")).await;
+    let (_, outsider) = app.sign_in(&phone(OWNER, "neighbour-m")).await;
+    let inbox = app.call(Method::GET, "/inbox", None, Some(&desk)).await;
+    let conv_id = inbox.json[0]["id"].as_str().unwrap().to_string();
+    let thread = app
+        .call(Method::GET, &format!("/inbox/{conv_id}"), None, Some(&desk))
+        .await;
+    let img_msg_id = thread.json["messages"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let doc_msg_id = thread.json["messages"][1]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Media proxy enforces permissions, tenant isolation, and Attachment headers for PDFs.
+    assert_eq!(
+        app.call(
+            Method::GET,
+            &format!("/inbox/media/{img_msg_id}"),
+            None,
+            Some(&outsider)
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
+    let raw_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/inbox/media/{doc_msg_id}"))
+        .header(header::COOKIE, desk.clone())
+        .body(Body::empty())
+        .unwrap();
+    let doc_res = app.router.clone().oneshot(raw_req).await.unwrap();
+    assert_eq!(doc_res.status(), StatusCode::OK);
+    assert_eq!(
+        doc_res.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert!(doc_res
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("attachment"));
+
+    // Clear staff attention after reviewing attachment so AI can handle next turn.
+    assert_eq!(
+        app.call(
+            Method::POST,
+            &format!("/inbox/{conv_id}/hand-back"),
+            None,
+            Some(&desk),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+
+    // 2. Owner switches AI provider to studio's own OpenAI-compatible endpoint & tests bounded action.
+    let set_ai = app
+        .call(
+            Method::PUT,
+            "/messaging/ai",
+            Some(json!({
+                "provider": "openai_compatible",
+                "model": "studio-llm",
+                "base_url": format!("http://127.0.0.1:{o_port}/v1"),
+                "api_key": "sk-own-key"
+            })),
+            Some(&owner),
+        )
+        .await;
+    assert_eq!(set_ai.status, StatusCode::OK, "{:?}", set_ai.json);
+    assert_eq!(set_ai.json["ai_provider"], "openai_compatible");
+    assert_eq!(set_ai.json["has_own_ai_key"], true);
+    assert!(!set_ai.json.to_string().contains("sk-own-key"));
+
+    app.call(
+        Method::PUT,
+        "/messaging/settings",
+        Some(json!({ "bot_mode": "ai" })),
+        Some(&owner),
+    )
+    .await;
+
+    // Create an upcoming bookable class and let AI emit a valid bounded action.
+    let tomorrow = (sqlx::query_scalar::<_, time::Date>("SELECT current_date")
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        + time::Duration::days(1))
+    .to_string();
+    let slots: Vec<Value> = (1..=7)
+        .map(|d| json!({ "weekday": d, "starts_at": "18:00", "ends_at": "19:00" }))
+        .collect();
+    let batch = app
+        .call(
+            Method::POST,
+            "/batches",
+            Some(json!({ "name": "Kalaripayattu", "branch_id": north_id, "capacity": 8, "slots": slots })),
+            Some(&owner),
+        )
+        .await
+        .json["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fut_s = app
+        .call(
+            Method::GET,
+            &format!("/sessions?date={tomorrow}"),
+            None,
+            Some(&owner),
+        )
+        .await
+        .json;
+    let sid = fut_s
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["batch_id"] == batch)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let aarav_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM students WHERE org_id = $1 AND name = 'Aarav'")
+            .bind(org.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    *openai.reply.lock().unwrap() = format!("Booked Aarav for tomorrow! [[BOOK:{sid}:{aarav_id}]]");
+    assert_eq!(
+        deliver(
+            &app,
+            &delivery(NUMBER_ID, PARENT, "wamid.book1", "Book Aarav tomorrow"),
+            None
+        )
+        .await,
+        StatusCode::OK
+    );
+    wait_for(
+        &pool,
+        "SELECT count(*) FROM session_bookings WHERE status = 'booked'",
+        1,
+    )
+    .await;
+    assert_eq!(openai.auth.lock().unwrap()[0], "Bearer sk-own-key");
 }

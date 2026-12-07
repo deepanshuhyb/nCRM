@@ -9,10 +9,9 @@ so the images have not been built and the stack has not been started from
 them. Expect to fix a detail or two on the first run; tell Claude what
 the error says.
 
-**Read this before inviting anyone:** out of the box, sign-in codes are
-written to the API's log (`CODE_SENDER=log`). That is fine while you are
-the only user and can read the log. To let the team sign in, set up
-"Sign-in codes over WhatsApp" below.
+**Read this before inviting anyone:** out of the box, sign-in accounts work immediately with **Email or Phone + Password**, and transactional email links/codes + OTP fallback are written to the API's log (`EMAIL_PROVIDER=log`, `CODE_SENDER=log`). To deliver verification and password reset emails to users, configure `EMAIL_PROVIDER` (`resend`, `cloudflare`, or `smtp`) and `EMAIL_FROM` in `deploy/.env`. To also send WhatsApp OTP codes, set up "Sign-in codes over WhatsApp" below.
+
+> **Temporary test login (REMOVE BEFORE PRODUCTION):** For quick pre-prod testing, see [docs/TEMP_TEST_CREDENTIALS.md](TEMP_TEST_CREDENTIALS.md) (`ENABLE_TEMP_TEST_ACCOUNT=false` by default — must be disabled and removed before production cutover).
 
 ## What runs
 
@@ -60,11 +59,12 @@ internet ──https──▶ nginx (host, ports 80/443)
    replace `app.example.com`, link it into `sites-enabled`, run
    `sudo certbot --nginx -d app.yourstudio.in`, then
    `sudo nginx -t && sudo systemctl reload nginx`.
-6. Create the studio and its first owner. There is no sign-up page yet,
-   so this is done once by hand; ask Claude for the exact command for
-   your studio's name and number (it creates one `organizations` row and
-   one owner in `staff`). Do **not** run `ncrm-dev-seed` on a server: it
-   fills a demo studio and refuses to run with secure cookies on.
+6. Create the studio and its first owner using `ncrm-admin`:
+   ```sh
+   docker compose -f deploy/docker-compose.yml --env-file deploy/.env exec api \
+     ncrm-admin studio create your-studio "Your Studio" 9876543210 "Your Name"
+   ```
+   Do **not** run `ncrm-dev-seed` on a server: it fills a demo studio and refuses to run with secure cookies on.
 7. Open the address and enter your number. With `CODE_SENDER=log` the
    code is in
    `docker compose -f deploy/docker-compose.yml logs api | grep "sign-in code"`;
@@ -165,8 +165,7 @@ Things to know:
   message. The Inbox says so instead of letting you send something that
   will bounce. Writing first needs approved templates, which reminders
   will use; that isn't built yet.
-- **Photos and voice notes** arrive as a line saying one was sent. They
-  can't be opened in the Inbox yet.
+- **Photos, voice notes and documents** arrive in the Inbox and download authenticated via `GET /inbox/media/{id}` once WhatsApp Cloud API is configured.
 - **Meta charges** for conversations; check their price list.
 - **If messages don't arrive**, the API log says why without quoting
   anyone: "a WhatsApp message arrived for a number no studio has" means
@@ -181,7 +180,7 @@ sends the provider the person's recent messages, their own students'
 names, classes, fees and class credits, and the timetable. Nothing about
 anyone else, and the model can't change anything. Tell the studio's
 families if your privacy notice needs it. `AI_MODEL` picks the model
-(default `claude-haiku-5-5`); usage is billed by the provider.
+(default `claude-haiku-4-5`); usage is billed by the provider.
 
 ## Updating
 
@@ -195,26 +194,84 @@ only ever add; nothing is dropped.
 
 ## Backups
 
-The data is the `ncrm-pg` volume. A nightly dump is the minimum:
+The data is the `ncrm-pg` volume. Use `deploy/backup.sh` for nightly compressed
+dumps with atomic writes and 14-day retention, and test restores with
+`deploy/restore-drill.sh`:
 
 ```sh
-docker compose -f deploy/docker-compose.yml exec -T postgres \
-  pg_dump -U ncrm -Fc ncrm > /var/backups/ncrm-$(date +%F).dump
+./deploy/backup.sh /var/backups/ncrm
+./deploy/restore-drill.sh /var/backups/ncrm/ncrm-<timestamp>.dump
 ```
 
-Put that in root's crontab, copy the files off the server, and try a
-restore once before you rely on it.
+Copy dumps off the server (e.g., encrypted S3/Backblaze bucket) and automate
+the cron job cleanly on the host.
+
+## Agent37 VM + Cloudflare Tunnel (Placeholder URL -> Custom Domain)
+
+To deploy the full Docker Compose stack (`postgres:16`, `api`, `worker`, `web`,
+plus a containerized `edge` nginx gateway) onto an **Agent37** Ubuntu KVM VM
+(`type: "vm"`, default `ap-south` Mumbai, `auto_sleep: false`) with a stable
+placeholder HTTPS URL (`https://ncrm-<instanceId>.agent37.app`) until your custom
+domain is ready:
+
+1. Create an API key on `https://agent37.com` and put it in the gitignored config
+   file:
+   ```sh
+   cp deploy/agent37.env.example deploy/.env.agent37
+   chmod 600 deploy/.env.agent37
+   # Fill in AGENT37_API_KEY=sk_live_...
+   ```
+2. Preview without making network calls, then deploy live:
+   ```sh
+   ./deploy/agent37-deploy.sh --dry-run
+   ./deploy/agent37-deploy.sh
+   ```
+   The deploy script packages only clean repo sources (never `.env*` secrets or
+   `target/`), provisions the VM if `AGENT37_INSTANCE_ID` is empty, exposes an
+   Agent37 public port on `EDGE_PORT` (`8088`), generates `POSTGRES_PASSWORD` &
+   `AUTH_SECRET` on the VM if absent, sets `PUBLIC_ORIGIN`, builds images
+   sequentially, and waits for `/healthz`.
+3. Create your first studio over Agent37 SSH:
+   ```sh
+   npx agent37 ssh <instance-id> -- 'cd ~/ncrm && docker compose -f deploy/docker-compose.yml --env-file deploy/.env exec api ncrm-admin studio create your-studio "Your Studio" 9876543210 "Your Name"'
+   ```
+4. **Switching to your Cloudflare domain later:** Create a Cloudflare Tunnel in
+   Zero Trust (`Networks -> Tunnels`) with a Public Hostname pointing at service
+   `http://edge:8888`, set `PUBLIC_ORIGIN_OVERRIDE=https://ncrm.yourdomain.com`
+   and `CLOUDFLARE_TUNNEL_TOKEN=...` in `deploy/.env.agent37`, and re-run
+   `./deploy/agent37-deploy.sh` (or run `docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.edge.yml --env-file deploy/.env --profile tunnel up -d` directly on the VM).
+
+## Shared VPS + Cloudflare Tunnel (without touching host nginx)
+
+If the VPS already runs other websites on ports `80`/`443`:
+
+1. Keep `EDGE_BIND=127.0.0.1` and a free `EDGE_PORT` (default `8088`) in
+   `deploy/.env`, and isolate the Compose project (`-p ncrm`).
+2. Start with a temporary `trycloudflare.com` URL before buying a domain (`--profile quick-tunnel`), read the generated URL from `docker compose -p ncrm ... logs quick-tunnel`, set `PUBLIC_ORIGIN` in `deploy/.env`, and recreate `api` (`up -d --no-deps api`).
+3. Once your domain is added to Cloudflare, create a Tunnel pointing to `http://edge:8888`, put `CLOUDFLARE_TUNNEL_TOKEN` + `PUBLIC_ORIGIN=https://<your-domain>` in `deploy/.env`, stop `quick-tunnel`, and start `--profile tunnel`:
+   ```sh
+   docker compose -p ncrm -f deploy/docker-compose.yml -f deploy/docker-compose.edge.yml --env-file deploy/.env --profile tunnel up -d
+   ```
 
 ## Settings
 
 | Variable | Where | What |
 |---|---|---|
 | `PUBLIC_ORIGIN` | `deploy/.env` | The dashboard's address. Requests that change anything are refused from any other origin |
+| `ALLOW_SELF_SERVE_SIGNUP` | `deploy/.env` | Default `true`. Set `false` for invite-only pilot (`ncrm-admin studio create` only) |
+| `ENABLE_TEMP_TEST_ACCOUNT` | `deploy/.env` | **TEMPORARY (remove before prod):** Default `false`. Set `true` in staging only to auto-seed the temp account in [docs/TEMP_TEST_CREDENTIALS.md](TEMP_TEST_CREDENTIALS.md) |
 | `POSTGRES_PASSWORD` | `deploy/.env` | Database password |
 | `AUTH_SECRET` | `deploy/.env` | Signs sign-in codes. Changing it cancels codes that were just sent; people already signed in stay signed in |
 | `CODE_SENDER` | `deploy/.env` | `log` or `whatsapp` |
+| `EMAIL_PROVIDER` | `deploy/.env` | `log` (default), `resend`, `cloudflare`, or `smtp` |
+| `EMAIL_FROM` | `deploy/.env` | Sender header required for live email delivery |
+| `RESEND_API_KEY` | `deploy/.env` | Needed when `EMAIL_PROVIDER=resend` |
+| `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | `deploy/.env` | Needed when `EMAIL_PROVIDER=cloudflare` |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_TLS` | `deploy/.env` | Needed when `EMAIL_PROVIDER=smtp` |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | `deploy/.env` | Optional Google OAuth credentials (redirect URI: `<PUBLIC_ORIGIN>/auth/google/callback`) |
 | `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_OTP_TEMPLATE`, `WHATSAPP_TEMPLATE_LANG` | `deploy/.env` | See "Sign-in codes over WhatsApp" |
 | `WORKER_INTERVAL_SECS` | `deploy/.env` | Seconds between housekeeping passes (default 300) |
+| `CLOUDFLARE_TUNNEL_TOKEN` | `deploy/.env` | Optional token for `cloudflared` (`deploy/docker-compose.edge.yml --profile tunnel`) routing to `http://edge:8888` |
 
 Cookies are `Secure` by default, so sign-in only works over https. More
 settings (WhatsApp messages, Razorpay) are added to `deploy/.env.example`

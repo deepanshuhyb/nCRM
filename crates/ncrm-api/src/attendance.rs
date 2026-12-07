@@ -11,9 +11,11 @@ use axum::http::StatusCode;
 use axum::Json;
 use ncrm_core::access::Capability;
 use ncrm_core::attendance::{
-    self, Alerts, Cancel, DayQuery, DropIn, Marks, SessionDetail, SessionSummary,
-    StudentAttendance, TeacherMark,
+    self, Alerts, BookingOutcome, Cancel, CancelBookingOutcome, DayQuery, DropIn, Marks,
+    NewBooking, NewSession, SessionDetail, SessionEdit, SessionSummary, StudentAttendance,
+    TeacherMark,
 };
+use ncrm_core::breaks::{self, NewBreak, StudentBreak};
 use ncrm_core::db::TenantTx;
 
 use crate::error::ApiError;
@@ -158,4 +160,104 @@ pub async fn for_student(
     let history = attendance::for_student(&mut tx, id).await?;
     tx.commit().await?;
     Ok(Json(history))
+}
+
+/// `POST /sessions`
+pub async fn create(
+    State(state): State<AppState>,
+    who: Staff,
+    Body(body): Body<NewSession>,
+) -> Result<(StatusCode, Json<SessionDetail>), ApiError> {
+    who.require(Capability::MarkAnyAttendance)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let detail = attendance::create_session(&mut tx, who.actor(), body).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(detail)))
+}
+
+/// `PUT /sessions/{id}`
+pub async fn reschedule(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+    Body(body): Body<SessionEdit>,
+) -> Result<Json<SessionDetail>, ApiError> {
+    who.require(Capability::MarkAnyAttendance)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let detail = attendance::reschedule_session(&mut tx, who.actor(), id, body).await?;
+    tx.commit().await?;
+    Ok(Json(detail))
+}
+
+/// `POST /sessions/{id}/bookings`
+pub async fn book(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+    Body(body): Body<NewBooking>,
+) -> Result<(StatusCode, Json<BookingOutcome>), ApiError> {
+    who.require(Capability::MarkAnyAttendance)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let outcome = attendance::book(&mut tx, who.actor(), id, body).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(outcome)))
+}
+
+/// `DELETE /bookings/{id}`
+pub async fn cancel_booking(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+) -> Result<Json<CancelBookingOutcome>, ApiError> {
+    who.require(Capability::MarkAnyAttendance)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let outcome = attendance::cancel_booking(&mut tx, who.actor(), id).await?;
+    tx.commit().await?;
+    Ok(Json(outcome))
+}
+
+/// `GET /students/{id}/breaks`
+pub async fn list_breaks(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<StudentBreak>>, ApiError> {
+    who.require(Capability::ManageStudents)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let items = breaks::list_for_student(&mut tx, who.actor(), id).await?;
+    tx.commit().await?;
+    Ok(Json(items))
+}
+
+/// `POST /students/{id}/breaks`
+pub async fn create_break(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+    Body(body): Body<NewBreak>,
+) -> Result<(StatusCode, Json<StudentBreak>), ApiError> {
+    who.require(Capability::ManageStudents)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let item = breaks::create(&mut tx, who.actor(), id, body).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+/// `DELETE /breaks/{id}`
+pub async fn remove_break(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    who.require(Capability::ManageStudents)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    breaks::remove(&mut tx, who.actor(), id).await?;
+    tx.commit().await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }

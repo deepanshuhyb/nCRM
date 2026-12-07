@@ -72,9 +72,14 @@ with sync_playwright() as p:
     def tabs():
         pg.goto(profile + "#details", wait_until="networkidle"); pg.wait_for_timeout(400); shot("details_tab")
         sel = pg.get_by_role("tab", selected=True).inner_text()
+        pg.get_by_role("button", name="Rename").first.click()
+        pg.get_by_label("Contact name").first.fill("Test Parent Updated")
+        pg.get_by_role("button", name="Save").first.click()
+        expect(pg.get_by_text("Test Parent Updated").first).to_be_visible(timeout=15000)
+        assert pg.get_by_role("tab", selected=True).inner_text().strip().startswith("Details"), "left the Details tab after renaming contact"
         pg.get_by_role("tab", name=re.compile("Attendance")).click(); pg.wait_for_timeout(300); shot("attendance_tab")
-        return f"deep link opened: {sel.strip()}"
-    step("profile tabs and deep link", tabs)
+        return f"deep link opened: {sel.strip()} | renamed contact"
+    step("profile tabs, contact rename, and deep link", tabs)
 
     def mark():
         pg.goto(B + "/attendance", wait_until="networkidle")

@@ -19,6 +19,8 @@ const COLUMNS: { name: string; note: string }[] = [
   { name: "Date of birth", note: "DD/MM/YYYY" },
   { name: "Joined on", note: "can be in the past" },
   { name: "Branch", note: "by name" },
+  { name: "Class", note: "optional, puts them in it" },
+  { name: "Plan", note: "monthly plan name" },
   { name: "Notes", note: "" },
 ];
 

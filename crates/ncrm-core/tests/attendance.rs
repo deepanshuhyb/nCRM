@@ -3,15 +3,18 @@
 
 use ncrm_core::access::Actor;
 use ncrm_core::attendance::{
-    self, AttendanceStatus, Cancel, DayQuery, DropIn, Mark, Marks, SessionStatus, TeacherMark,
+    self, AttendanceStatus, BookingStatus, Cancel, DayQuery, DropIn, Mark, Marks, NewBooking,
+    NewSession, SessionEdit, SessionStatus, TeacherMark,
 };
 use ncrm_core::batches::{self, BatchEdit, NewBatch, Slot};
 use ncrm_core::branches::{self, NewBranch};
+use ncrm_core::breaks::{self, NewBreak};
 use ncrm_core::credits::{self, SellPack};
 use ncrm_core::db::{TenantTx, MIGRATOR};
 use ncrm_core::enrollments::{self, NewEnrollment};
 use ncrm_core::orgs::{self, NewOrganization, Organization};
 use ncrm_core::plans::{self, NewPlan, PlanKind};
+use ncrm_core::rooms::{self, NewRoom};
 use ncrm_core::staff::{self, NewStaff, Staff, StaffRole};
 use ncrm_core::students::{self, NewStudent, StudentEdit, StudentStatus};
 use ncrm_core::Error;
@@ -138,6 +141,7 @@ async fn world(pool: &PgPool, slug: &str) -> World {
             room_id: None,
             instructor_id: Some(teacher.id),
             capacity: None,
+            drop_in_capacity: None,
             starts_on: Some(today - Duration::days(20)),
             ends_on: None,
             slots: every_day(time!(00:00), time!(00:01)),
@@ -255,16 +259,40 @@ async fn sessions_come_from_the_timetable_for_today_and_the_past_only(pool: PgPo
     assert_eq!(first, again, "asking twice doesn't create it twice");
     session_on(&mut t, &w, w.today - Duration::days(3)).await;
 
-    let tomorrow = attendance::day(
+    let ahead = attendance::day(
         &mut t,
         actor(&w.desk),
         DayQuery {
-            date: Some(w.today + Duration::days(1)),
+            date: Some(w.today + Duration::days(3)),
+            branch_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ahead.len(), 1);
+    assert!(!ahead[0].ended);
+    let mark_future = attendance::mark(
+        &mut t,
+        actor(&w.desk),
+        ahead[0].id,
+        marks(&[(w.asha, Present)]),
+    )
+    .await;
+    assert!(
+        matches!(mark_future, Err(Error::Invalid(_))),
+        "future class cannot be marked: {mark_future:?}"
+    );
+
+    let too_far = attendance::day(
+        &mut t,
+        actor(&w.desk),
+        DayQuery {
+            date: Some(w.today + Duration::days(60)),
             branch_id: None,
         },
     )
     .await;
-    assert!(matches!(tomorrow, Err(Error::Invalid(_))), "{tomorrow:?}");
+    assert!(matches!(too_far, Err(Error::Invalid(_))), "{too_far:?}");
     // Before the class started: nothing.
     let before = attendance::day(
         &mut t,
@@ -743,6 +771,7 @@ async fn a_schedule_change_replaces_untouched_sessions_and_keeps_marked_ones(poo
             room_id: None,
             instructor_id: b.instructor_id,
             capacity: None,
+            drop_in_capacity: None,
             starts_on: b.starts_on,
             ends_on: None,
             active: true,
@@ -796,4 +825,463 @@ async fn another_studio_sees_no_sessions(pool: PgPool) {
         .unwrap();
     assert_eq!(day.len(), 1);
     assert_ne!(day[0].id, id);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn reschedule_and_extra_sessions_guard_clashes_and_survive_edits(pool: PgPool) {
+    let w = world(&pool, "alpha").await;
+    let mut t = tx(&pool, &w).await;
+    let owner = actor(&w.owner);
+    let desk = actor(&w.desk);
+    let room_a = rooms::create(
+        &mut t,
+        owner,
+        w.branch,
+        NewRoom {
+            name: "Studio A".into(),
+            capacity: Some(10),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let room_b = rooms::create(
+        &mut t,
+        owner,
+        w.branch,
+        NewRoom {
+            name: "Studio B".into(),
+            capacity: Some(10),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let extra_date = w.today + Duration::days(2);
+
+    // Extra one-off class clashes if it overlaps teacher or room on that day.
+    let clash_teacher = attendance::create_session(
+        &mut t,
+        desk,
+        NewSession {
+            batch_id: w.batch,
+            on_date: extra_date,
+            starts_at: time!(00:00),
+            ends_at: time!(00:30),
+            room_id: Some(room_b),
+            instructor_id: Some(w.teacher.id),
+        },
+    )
+    .await;
+    assert!(
+        matches!(clash_teacher, Err(Error::Conflict(_))),
+        "{clash_teacher:?}"
+    );
+
+    let extra = attendance::create_session(
+        &mut t,
+        desk,
+        NewSession {
+            batch_id: w.batch,
+            on_date: extra_date,
+            starts_at: time!(17:00),
+            ends_at: time!(18:00),
+            room_id: Some(room_a),
+            instructor_id: Some(w.other_teacher.id),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(extra.summary.manual);
+    assert_eq!(extra.summary.room_name.as_deref(), Some("Studio A"));
+
+    // A weekly slot on that date cannot clash with an existing extra session's room.
+    let same_day = attendance::day(
+        &mut t,
+        desk,
+        DayQuery {
+            date: Some(extra_date),
+            branch_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let scheduled = same_day
+        .iter()
+        .find(|s| s.id != extra.summary.id)
+        .unwrap()
+        .id;
+
+    // Reschedule scheduled meeting to room_b and a new time on the next day.
+    let moved_date = extra_date + Duration::days(1);
+    let moved = attendance::reschedule_session(
+        &mut t,
+        desk,
+        scheduled,
+        SessionEdit {
+            on_date: moved_date,
+            starts_at: time!(19:00),
+            ends_at: time!(20:00),
+            room_id: Some(room_b),
+            instructor_id: Some(w.teacher.id),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(moved.summary.manual);
+    assert_eq!(moved.summary.on_date, moved_date);
+    assert_eq!(moved.summary.starts_at, time!(19:00));
+    assert_eq!(moved.summary.room_name.as_deref(), Some("Studio B"));
+
+    // Revisiting `extra_date` does not resurrect the moved weekly meeting.
+    let revisited = attendance::day(
+        &mut t,
+        desk,
+        DayQuery {
+            date: Some(extra_date),
+            branch_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(revisited.len(), 1);
+    assert_eq!(revisited[0].id, extra.summary.id);
+
+    // Updating the weekly batch schedule preserves both the extra and moved sessions.
+    let b = batches::get(&mut t, owner, w.batch)
+        .await
+        .unwrap()
+        .summary
+        .batch;
+    batches::update(
+        &mut t,
+        owner,
+        w.batch,
+        BatchEdit {
+            name: b.name,
+            style: b.style,
+            branch_id: b.branch_id,
+            room_id: Some(room_a),
+            instructor_id: b.instructor_id,
+            capacity: b.capacity,
+            drop_in_capacity: None,
+            starts_on: b.starts_on,
+            ends_on: b.ends_on,
+            active: true,
+            slots: every_day(time!(01:00), time!(02:00)),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(attendance::get(&mut t, desk, extra.summary.id)
+        .await
+        .is_ok());
+    assert!(attendance::get(&mut t, desk, moved.summary.id)
+        .await
+        .is_ok());
+
+    // Already-marked today's session cannot move dates.
+    let today_s = session_on(&mut t, &w, w.today).await;
+    attendance::mark(&mut t, desk, today_s, marks(&[(w.asha, Present)]))
+        .await
+        .unwrap();
+    let blocked = attendance::reschedule_session(
+        &mut t,
+        desk,
+        today_s,
+        SessionEdit {
+            on_date: moved_date,
+            starts_at: time!(15:00),
+            ends_at: time!(16:00),
+            room_id: Some(room_b),
+            instructor_id: Some(w.teacher.id),
+        },
+    )
+    .await;
+    assert!(matches!(blocked, Err(Error::Invalid(_))), "{blocked:?}");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn future_bookings_enforce_drop_in_capacity_and_promote_waitlist(pool: PgPool) {
+    let w = world(&pool, "alpha").await;
+    let mut t = tx(&pool, &w).await;
+    let owner = actor(&w.owner);
+    let desk = actor(&w.desk);
+
+    // Tight capacity: 3 members already enrolled; allow 1 total extra seat (capacity = 4, drop_in_capacity = 1).
+    let b = batches::get(&mut t, owner, w.batch)
+        .await
+        .unwrap()
+        .summary
+        .batch;
+    batches::update(
+        &mut t,
+        owner,
+        w.batch,
+        BatchEdit {
+            name: b.name,
+            style: b.style,
+            branch_id: b.branch_id,
+            room_id: b.room_id,
+            instructor_id: b.instructor_id,
+            capacity: Some(4),
+            drop_in_capacity: Some(1),
+            starts_on: b.starts_on,
+            ends_on: b.ends_on,
+            active: true,
+            slots: every_day(time!(00:00), time!(00:01)),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (_, unmarked_before) = attendance::counts(&mut t).await.unwrap();
+    let d = new_student(&mut t, desk, "Dev").await;
+    let e = new_student(&mut t, desk, "Esha").await;
+    let future_date = w.today + Duration::days(3);
+    let future = attendance::day(
+        &mut t,
+        desk,
+        DayQuery {
+            date: Some(future_date),
+            branch_id: None,
+        },
+    )
+    .await
+    .unwrap()[0]
+        .id;
+
+    // Future session never triggers unmarked alerts or inflates today's count.
+    let (today_count, unmarked) = attendance::counts(&mut t).await.unwrap();
+    assert_eq!(today_count, 1);
+    assert_eq!(
+        unmarked, unmarked_before,
+        "creating/visiting a future session must not inflate unmarked alerts"
+    );
+    let alerts = attendance::alerts(&mut t, desk).await.unwrap();
+    assert!(alerts.unmarked.iter().all(|s| s.on_date <= w.today));
+
+    // Book Dev -> confirmed; Esha without waitlist refused, with waitlist queued.
+    let first = attendance::book(
+        &mut t,
+        desk,
+        future,
+        NewBooking {
+            student_id: d,
+            waitlist_if_full: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.booking.status, BookingStatus::Booked);
+    assert_eq!(first.session.summary.booked, 1);
+    assert_eq!(first.session.summary.expected, 4);
+
+    let refused = attendance::book(
+        &mut t,
+        desk,
+        future,
+        NewBooking {
+            student_id: e,
+            waitlist_if_full: false,
+        },
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+
+    let second = attendance::book(
+        &mut t,
+        desk,
+        future,
+        NewBooking {
+            student_id: e,
+            waitlist_if_full: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.booking.status, BookingStatus::Waitlisted);
+    assert_eq!(second.booking.waitlist_position, Some(1));
+    assert_eq!(second.session.summary.waitlisted, 1);
+
+    // Cancelling Dev automatically promotes Esha to confirmed.
+    let cancelled = attendance::cancel_booking(&mut t, desk, first.booking.id)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.promoted_student_id, Some(e));
+    assert_eq!(cancelled.session.summary.booked, 1);
+    assert_eq!(cancelled.session.summary.waitlisted, 0);
+
+    // Same-day pre-booking: appears on today's roster, blocks overflow walk-in,
+    // and removing it as a drop-in cancels the booking and promotes waitlist.
+    let today_id = session_on(&mut t, &w, w.today).await;
+    attendance::book(
+        &mut t,
+        desk,
+        today_id,
+        NewBooking {
+            student_id: d,
+            waitlist_if_full: true,
+        },
+    )
+    .await
+    .unwrap();
+    attendance::book(
+        &mut t,
+        desk,
+        today_id,
+        NewBooking {
+            student_id: e,
+            waitlist_if_full: true,
+        },
+    )
+    .await
+    .unwrap();
+    let f = new_student(&mut t, desk, "Farhan").await;
+    let walk_in_over =
+        attendance::add_drop_in(&mut t, desk, today_id, DropIn { student_id: f }).await;
+    assert!(matches!(walk_in_over, Err(Error::Conflict(_))));
+    let after_rm = attendance::remove_drop_in(&mut t, desk, today_id, d)
+        .await
+        .unwrap();
+    assert_eq!(after_rm.summary.booked, 1);
+    assert_eq!(after_rm.summary.waitlisted, 0);
+    assert!(after_rm
+        .roster
+        .unwrap()
+        .iter()
+        .any(|r| r.student_id == e && r.drop_in));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn student_breaks_skip_rosters_streaks_and_open_spots(pool: PgPool) {
+    let w = world(&pool, "alpha").await;
+    let mut t = tx(&pool, &w).await;
+    let owner = actor(&w.owner);
+    let desk = actor(&w.desk);
+
+    // Asha missed the last three days.
+    for offset in [3, 2, 1] {
+        let s = session_on(&mut t, &w, w.today - Duration::days(offset)).await;
+        attendance::mark(&mut t, desk, s, marks(&[(w.asha, Absent)]))
+            .await
+            .unwrap();
+    }
+    let alerts_before = attendance::alerts(&mut t, desk).await.unwrap();
+    assert!(alerts_before
+        .streaks
+        .iter()
+        .any(|st| st.student_id == w.asha));
+
+    // Put Asha on a break from yesterday through tomorrow.
+    let br = breaks::create(
+        &mut t,
+        desk,
+        w.asha,
+        NewBreak {
+            starts_on: w.today - Duration::days(1),
+            ends_on: w.today + Duration::days(1),
+            reason: Some("Exams".into()),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Overlapping break is rejected; reversed range is rejected.
+    let overlap = breaks::create(
+        &mut t,
+        desk,
+        w.asha,
+        NewBreak {
+            starts_on: w.today,
+            ends_on: w.today + Duration::days(4),
+            reason: None,
+        },
+    )
+    .await;
+    assert!(matches!(overlap, Err(Error::Conflict(_))), "{overlap:?}");
+    let bad = breaks::create(
+        &mut t,
+        desk,
+        w.asha,
+        NewBreak {
+            starts_on: w.today + Duration::days(5),
+            ends_on: w.today + Duration::days(4),
+            reason: None,
+        },
+    )
+    .await;
+    assert!(matches!(bad, Err(Error::Invalid(_))), "{bad:?}");
+
+    // Asha is skipped on today's roster and streak alerts during her break.
+    let today_id = session_on(&mut t, &w, w.today).await;
+    let today_s = attendance::get(&mut t, desk, today_id).await.unwrap();
+    assert_eq!(today_s.summary.expected, 2);
+    assert!(!today_s
+        .roster
+        .unwrap()
+        .iter()
+        .any(|r| r.student_id == w.asha));
+    let alerts_during = attendance::alerts(&mut t, desk).await.unwrap();
+    assert!(!alerts_during
+        .streaks
+        .iter()
+        .any(|st| st.student_id == w.asha));
+
+    // Tight capacity: 3 members total -> during break Asha frees 1 seat on today's class!
+    let b = batches::get(&mut t, owner, w.batch)
+        .await
+        .unwrap()
+        .summary
+        .batch;
+    batches::update(
+        &mut t,
+        owner,
+        w.batch,
+        BatchEdit {
+            name: b.name,
+            style: b.style,
+            branch_id: b.branch_id,
+            room_id: b.room_id,
+            instructor_id: b.instructor_id,
+            capacity: Some(3),
+            drop_in_capacity: None,
+            starts_on: b.starts_on,
+            ends_on: b.ends_on,
+            active: true,
+            slots: every_day(time!(00:00), time!(00:01)),
+        },
+    )
+    .await
+    .unwrap();
+    let d = new_student(&mut t, desk, "Dev").await;
+    let future_id = attendance::day(
+        &mut t,
+        desk,
+        DayQuery {
+            date: Some(w.today + Duration::days(1)),
+            branch_id: None,
+        },
+    )
+    .await
+    .unwrap()[0]
+        .id;
+    let booked = attendance::book(
+        &mut t,
+        desk,
+        future_id,
+        NewBooking {
+            student_id: d,
+            waitlist_if_full: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(booked.booking.status, BookingStatus::Booked);
+
+    // Ending Asha's break brings her back on today's expected count and alerts.
+    breaks::remove(&mut t, desk, br.id).await.unwrap();
+    let today_after_id = session_on(&mut t, &w, w.today).await;
+    let today_after = attendance::get(&mut t, desk, today_after_id).await.unwrap();
+    assert_eq!(today_after.summary.expected, 3);
 }

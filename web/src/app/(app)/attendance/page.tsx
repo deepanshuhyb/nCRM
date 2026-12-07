@@ -1,29 +1,53 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 
+import { DateJump } from "@/components/date-jump";
 import { Meter } from "@/components/graphs";
 import { SessionRow, sessionState } from "@/components/session-row";
 import { EmptyState, Page, PageHeader, SectionHeader } from "@/components/ui";
-import { getAttendanceAlerts, getMe, getSummary, listBranches, listSessions } from "@/lib/api-server";
+import {
+  getAttendanceAlerts,
+  getMe,
+  getSummary,
+  listBatches,
+  listBranches,
+  listRooms,
+  listSessions,
+  listStaff,
+} from "@/lib/api-server";
 import { addDays, formatDay, minutesOf } from "@/lib/format";
+
+import { AddExtraSession } from "./extra-session";
 
 export const metadata: Metadata = { title: "Today" };
 
 /**
  * One day's classes. The inverted block is the day as a strip (each class
  * a block as wide as it is long, filled once it's marked), so "what's left
- * to do today" is answered before reading a word.
+ * to do today" is answered before reading a word. Future dates up to 30 days
+ * ahead let staff book drop-ins and adjust one-off meetings.
  */
 export default async function AttendancePage({ searchParams }: PageProps<"/attendance">) {
   const params = await searchParams;
   const [me, summary, branches] = await Promise.all([getMe(), getSummary(), listBranches()]);
   const studio = me.studio!;
+  const can = new Set(studio.capabilities);
+  const markAny = can.has("mark_any_attendance");
   const today = summary.today;
+  const minDate = addDays(today, -90);
+  const maxDate = addDays(today, 30);
   const asked = typeof params.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(params.date) ? params.date : today;
-  const date = asked > today || asked < addDays(today, -90) ? today : asked;
+  const date = asked > maxDate || asked < minDate ? today : asked;
   const branch = branches.find((b) => b.id === params.branch);
-  const [sessions, alerts] = await Promise.all([listSessions({ date, branchId: branch?.id }), getAttendanceAlerts()]);
+  const [sessions, alerts, batches, rooms, team] = await Promise.all([
+    listSessions({ date, branchId: branch?.id }),
+    getAttendanceAlerts(),
+    markAny ? listBatches({ branchId: branch?.id }) : Promise.resolve([]),
+    markAny ? listRooms() : Promise.resolve([]),
+    markAny && can.has("manage_staff") ? listStaff() : Promise.resolve([]),
+  ]);
   const isToday = date === today;
+  const isFuture = date > today;
   const otherDays = alerts.unmarked.filter((s) => s.on_date !== date);
 
   const href = (next: { date?: string; branch?: string | null }) => {
@@ -49,24 +73,34 @@ export default async function AttendancePage({ searchParams }: PageProps<"/atten
         lead={
           sessions.length === 0
             ? `${isToday ? `${formatDay(date)}. ` : ""}No classes on this day.`
-            : `${isToday ? `${formatDay(date)}. ` : ""}${sessions.length} ${sessions.length === 1 ? "class" : "classes"}. Tap one to mark who came.`
+            : isFuture
+              ? `${sessions.length} upcoming ${sessions.length === 1 ? "class" : "classes"}. Tap one to book a spot or move it.`
+              : `${isToday ? `${formatDay(date)}. ` : ""}${sessions.length} ${sessions.length === 1 ? "class" : "classes"}. Tap one to mark who came.`
         }
         actions={
-          <nav aria-label="Day" className="flex flex-wrap gap-2">
-            {date > addDays(today, -90) ? (
+          <nav aria-label="Day" className="flex flex-wrap items-center gap-2">
+            {date > minDate ? (
               <Link href={href({ date: addDays(date, -1) })} className="btn btn-ghost">
                 Day before
               </Link>
             ) : null}
+            <DateJump
+              basePath="/attendance"
+              value={date}
+              min={minDate}
+              max={maxDate}
+              defaultDate={today}
+              extraParams={branch ? { branch: branch.id } : undefined}
+            />
+            {date < maxDate ? (
+              <Link href={href({ date: addDays(date, 1) })} className="btn btn-ghost">
+                Day after
+              </Link>
+            ) : null}
             {!isToday ? (
-              <>
-                <Link href={href({ date: addDays(date, 1) })} className="btn btn-ghost">
-                  Day after
-                </Link>
-                <Link href={href({ date: today })} className="btn btn-dark">
-                  Today
-                </Link>
-              </>
+              <Link href={href({ date: today })} className="btn btn-dark">
+                Today
+              </Link>
             ) : null}
           </nav>
         }
@@ -77,19 +111,27 @@ export default async function AttendancePage({ searchParams }: PageProps<"/atten
           <div className="flex flex-wrap items-end justify-between gap-x-8 gap-y-3">
             <div>
               <h2 id="day-title" className="stat-label m-0 text-sm">
-                {isToday ? "The day so far" : "How the day went"}
+                {isFuture ? "Booked for the day" : isToday ? "The day so far" : "How the day went"}
               </h2>
               <p className="num m-0 mt-2 text-[44px] sm:text-[56px]">
-                {done} of {running.length}
+                {isFuture ? running.length : `${done} of ${running.length}`}
               </p>
               <p className="m-0 mt-2 font-semibold" style={{ color: "var(--hero-soft)" }}>
-                {running.length === 1 ? "class" : "classes"} marked
-                {due > 0 ? `. ${due} ${due === 1 ? "is" : "are"} over and waiting.` : marked > 0 ? `. ${came} of ${marked} students came.` : "."}
+                {isFuture
+                  ? `${running.length === 1 ? "class scheduled" : "classes scheduled"}. ${running.reduce((n, s) => n + s.expected, 0)} expected.`
+                  : (
+                    <>
+                      {running.length === 1 ? "class" : "classes"} marked
+                      {due > 0 ? `. ${due} ${due === 1 ? "is" : "are"} over and waiting.` : marked > 0 ? `. ${came} of ${marked} students came.` : "."}
+                    </>
+                  )}
               </p>
             </div>
-            <div className="min-w-[180px] flex-1 sm:max-w-[320px]">
-              <Meter value={done / running.length} />
-            </div>
+            {!isFuture ? (
+              <div className="min-w-[180px] flex-1 sm:max-w-[320px]">
+                <Meter value={done / running.length} />
+              </div>
+            ) : null}
           </div>
           <nav aria-label="Classes through the day" className="day-strip">
             {sessions.map((s) => {
@@ -194,6 +236,16 @@ export default async function AttendancePage({ searchParams }: PageProps<"/atten
           </section>
         </aside>
       </div>
+
+      {markAny && batches.length > 0 ? (
+        <AddExtraSession
+          defaultDate={date}
+          today={today}
+          batches={batches}
+          rooms={rooms.filter((r) => r.active)}
+          team={team.filter((t) => t.active)}
+        />
+      ) : null}
     </Page>
   );
 }

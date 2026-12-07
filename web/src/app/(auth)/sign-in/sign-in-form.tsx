@@ -1,173 +1,316 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState, type FormEvent } from "react";
-
+import { useState, type FormEvent } from "react";
+import {
+  AuthDivider,
+  AuthLegalLinks,
+  GoogleAuthButton,
+  PasswordField,
+} from "@/components/auth-fields";
 import { ApiError, apiSend } from "@/lib/api-client";
+import { looksLikeEmail } from "@/lib/auth-validation";
+import { safeNextPath } from "@/lib/safe-redirect";
 import type { Me } from "@/lib/types";
 
-const RESEND_AFTER_SECONDS = 30;
-
-/**
- * Two steps on one card: phone number, then the 6-digit code.
- * `next` has already been checked by `safeNextPath` on the server.
- */
-export function SignInForm({ next }: { next: string }) {
+export function SignInForm({
+  next,
+  initialPhone = "",
+  initialIdentifier = "",
+  signupEnabled = false,
+  googleEnabled = false,
+}: {
+  next: string;
+  initialPhone?: string;
+  initialIdentifier?: string;
+  signupEnabled?: boolean;
+  googleEnabled?: boolean;
+}) {
   const router = useRouter();
-  const [step, setStep] = useState<"phone" | "code">("phone");
-  const [phone, setPhone] = useState("");
+  const [mode, setMode] = useState<"password" | "code">("password");
+  const [identifier, setIdentifier] = useState(initialIdentifier || initialPhone);
+  const [password, setPassword] = useState("");
+  const [codeSent, setCodeSent] = useState(false);
   const [code, setCode] = useState("");
-  const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [resendIn, setResendIn] = useState(0);
-  const codeRef = useRef<HTMLInputElement>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (resendIn <= 0) return;
-    const t = setTimeout(() => setResendIn((s) => s - 1), 1000);
-    return () => clearTimeout(t);
-  }, [resendIn]);
+  const destination = safeNextPath(next);
 
-  useEffect(() => {
-    if (step === "code") codeRef.current?.focus();
-  }, [step]);
-
-  async function sendCode(e?: FormEvent) {
-    e?.preventDefault();
-    setError(null);
-    if (phone.replace(/\D/g, "").length < 10) {
-      setError("Enter your 10-digit mobile number.");
+  async function submitPassword(e: FormEvent) {
+    e.preventDefault();
+    const cleaned = identifier.trim();
+    if (!cleaned) {
+      setError("Enter your email address or phone number.");
       return;
     }
+    if (!password) {
+      setError("Enter your password.");
+      return;
+    }
+    setError(null);
     setBusy(true);
     try {
-      await apiSend("POST", "/auth/code", { phone });
-      setStep("code");
-      setCode("");
-      setResendIn(RESEND_AFTER_SECONDS);
+      await apiSend<Me>("POST", "/auth/login", { identifier: cleaned, password });
+      router.replace(destination);
+      router.refresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Something went wrong. Try again.");
+      setError(
+        err instanceof ApiError
+          ? err.message
+          : "Couldn't sign in right now. Try again.",
+      );
+      setBusy(false);
+    }
+  }
+
+  async function requestCode(e: FormEvent) {
+    e.preventDefault();
+    const cleaned = identifier.trim();
+    if (!cleaned) {
+      setError("Enter your verified email or WhatsApp phone number.");
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      await apiSend("POST", "/auth/code", { identifier: cleaned });
+      setCodeSent(true);
+    } catch (err) {
+      setError(
+        err instanceof ApiError
+          ? err.message
+          : "Couldn't send a code right now. Try again.",
+      );
     } finally {
       setBusy(false);
     }
   }
 
-  async function verify(e: FormEvent) {
-    e.preventDefault();
+  async function submitCode(digits: string) {
+    const cleaned = identifier.trim();
     setError(null);
-    if (!/^\d{6}$/.test(code)) {
-      setError("The code has 6 digits.");
-      return;
-    }
     setBusy(true);
     try {
-      const me = await apiSend<Me>("POST", "/auth/verify", { phone, code });
-      const destination = me.studio ? next : `/choose-studio${next === "/" ? "" : `?next=${encodeURIComponent(next)}`}`;
+      await apiSend<Me>("POST", "/auth/verify", { identifier: cleaned, code: digits });
       router.replace(destination);
       router.refresh();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Something went wrong. Try again.");
+      setError(
+        err instanceof ApiError ? err.message : "That code didn't work. Try again.",
+      );
+      setCode("");
       setBusy(false);
     }
+  }
+
+  function verifyCode(e: FormEvent) {
+    e.preventDefault();
+    const digits = code.replace(/\D/g, "");
+    if (digits.length < 6) {
+      setError("Enter the 6-digit code.");
+      return;
+    }
+    void submitCode(digits);
+  }
+
+  function switchMode(nextMode: "password" | "code") {
+    setMode(nextMode);
+    setCodeSent(false);
+    setCode("");
+    setError(null);
   }
 
   return (
     <section className="float p-6 sm:p-8" aria-labelledby="sign-in-title">
       <div>
         <h1 id="sign-in-title" className="h-page">
-          {step === "phone" ? "Sign in to your studio." : "Check WhatsApp."}
+          {mode === "code" && codeSent ? "Enter the 6-digit code" : "Sign in"}
         </h1>
         <p className="soft mt-3 mb-6 text-base">
-          {step === "phone"
-            ? "We'll send a 6-digit code to the number your studio has for you."
-            : `If ${phone} belongs to a studio, a code is on its way. It works for 10 minutes.`}
+          {mode === "password"
+            ? "Sign in with your studio email or phone number and password."
+            : codeSent
+              ? `We sent a 6-digit code to ${
+                  looksLikeEmail(identifier) ? identifier.trim() : "your WhatsApp or verified contact"
+                }.`
+              : "Get a one-time 6-digit code on your verified email or studio WhatsApp."}
         </p>
       </div>
 
-      {step === "phone" ? (
-        <form onSubmit={sendCode} noValidate className="flex flex-col gap-4">
+      {googleEnabled && !(mode === "code" && codeSent) ? (
+        <>
+          <GoogleAuthButton
+            label="Continue with Google"
+            next={destination}
+            disabled={busy}
+            onError={setError}
+          />
+          <AuthDivider label="or" />
+        </>
+      ) : null}
+
+      {mode === "password" ? (
+        <form onSubmit={submitPassword} noValidate className="flex flex-col gap-4">
           <div>
-            <label htmlFor="phone" className="field-label">
-              Mobile number
+            <label htmlFor="identifier" className="field-label">
+              Email or phone
             </label>
             <input
-              id="phone"
-              name="phone"
-              type="tel"
-              inputMode="tel"
-              autoComplete="tel"
-              placeholder="98765 43210"
-              className="field"
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              aria-invalid={error ? true : undefined}
-              aria-describedby={error ? "sign-in-error" : undefined}
-              maxLength={20}
+              id="identifier"
+              type="text"
+              autoComplete="username"
               required
+              autoFocus
+              className="field"
+              placeholder="you@studio.com or 98765 43210"
+              value={identifier}
+              onChange={(e) => setIdentifier(e.target.value)}
+              aria-invalid={error ? "true" : undefined}
             />
           </div>
-          <ErrorLine message={error} />
+
+          <PasswordField
+            id="password"
+            label="Password"
+            value={password}
+            onChange={setPassword}
+            autoComplete="current-password"
+            placeholder="Your password"
+            error={Boolean(error)}
+          />
+
+          <div className="-mt-2 flex justify-end">
+            <Link
+              href="/forgot-password"
+              className="soft inline-flex min-h-[44px] items-center text-sm font-semibold underline"
+            >
+              Forgot password?
+            </Link>
+          </div>
+
+          <p role="alert" className="field-error m-0 min-h-[1.2em]">
+            {error}
+          </p>
+
           <button type="submit" className="btn btn-primary w-full" disabled={busy}>
-            {busy ? "Sending code…" : "Send code"}
+            {busy ? "Signing in…" : "Sign in"}
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-ghost w-full"
+            onClick={() => switchMode("code")}
+            disabled={busy}
+          >
+            Use a 6-digit code instead
+          </button>
+        </form>
+      ) : !codeSent ? (
+        <form onSubmit={requestCode} noValidate className="flex flex-col gap-4">
+          <div>
+            <label htmlFor="code-identifier" className="field-label">
+              Email or WhatsApp phone
+            </label>
+            <input
+              id="code-identifier"
+              type="text"
+              autoComplete="username"
+              required
+              autoFocus
+              className="field"
+              placeholder="you@studio.com or 98765 43210"
+              value={identifier}
+              onChange={(e) => setIdentifier(e.target.value)}
+              aria-invalid={error ? "true" : undefined}
+            />
+          </div>
+
+          <p role="alert" className="field-error m-0 min-h-[1.2em]">
+            {error}
+          </p>
+
+          <button type="submit" className="btn btn-primary w-full" disabled={busy}>
+            {busy ? "Sending…" : "Send 6-digit code"}
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-ghost w-full"
+            onClick={() => switchMode("password")}
+            disabled={busy}
+          >
+            Use password instead
           </button>
         </form>
       ) : (
-        <form onSubmit={verify} noValidate className="flex flex-col gap-4">
+        <form onSubmit={verifyCode} noValidate className="flex flex-col gap-4">
           <div>
             <label htmlFor="code" className="field-label">
               6-digit code
             </label>
             <input
               id="code"
-              ref={codeRef}
-              name="code"
               type="text"
               inputMode="numeric"
               autoComplete="one-time-code"
-              pattern="\d{6}"
               maxLength={6}
+              autoFocus
               className="field field-code"
+              placeholder="••••••"
               value={code}
-              onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-              aria-invalid={error ? true : undefined}
-              aria-describedby={error ? "sign-in-error" : undefined}
-              required
+              onChange={(e) => {
+                const digits = e.target.value.replace(/\D/g, "").slice(0, 6);
+                setCode(digits);
+                if (digits.length === 6 && !busy) void submitCode(digits);
+              }}
+              aria-invalid={error ? "true" : undefined}
             />
           </div>
-          <ErrorLine message={error} />
+
+          <p role="alert" className="field-error m-0 min-h-[1.2em]">
+            {error}
+          </p>
+
           <button type="submit" className="btn btn-primary w-full" disabled={busy}>
-            {busy ? "Checking…" : "Sign in"}
+            {busy ? "Checking…" : "Verify & sign in"}
           </button>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <button
-              type="button"
-              className="btn btn-quiet"
-              onClick={() => {
-                setStep("phone");
-                setError(null);
-              }}
-            >
-              Use another number
-            </button>
-            <button
-              type="button"
-              className="btn btn-quiet"
-              disabled={busy || resendIn > 0}
-              onClick={() => sendCode()}
-            >
-              {resendIn > 0 ? `Send again in ${resendIn}s` : "Send a new code"}
-            </button>
-          </div>
+
+          <button
+            type="button"
+            className="btn btn-ghost w-full"
+            disabled={busy}
+            onClick={() => {
+              setCodeSent(false);
+              setCode("");
+              setError(null);
+            }}
+          >
+            Use a different contact
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-quiet w-full"
+            disabled={busy}
+            onClick={() => switchMode("password")}
+          >
+            Use password instead
+          </button>
         </form>
       )}
-    </section>
-  );
-}
 
-function ErrorLine({ message }: { message: string | null }) {
-  return (
-    <p id="sign-in-error" role="alert" aria-live="assertive" className="field-error m-0 min-h-[1.2em]">
-      {message}
-    </p>
+      {signupEnabled ? (
+        <p className="soft m-0 mt-4 text-center text-sm">
+          New to ncrm?{" "}
+          <Link href="/sign-up" className="font-semibold underline">
+            Create a studio
+          </Link>
+        </p>
+      ) : null}
+
+      <AuthLegalLinks />
+    </section>
   );
 }

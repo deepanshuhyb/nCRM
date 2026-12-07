@@ -75,9 +75,11 @@ pub struct Batch {
     pub name: String,
     pub style: Option<String>,
     pub capacity: Option<i32>,
+    pub drop_in_capacity: Option<i32>,
     pub starts_on: Date,
     pub ends_on: Option<Date>,
     pub active: bool,
+    pub version: i32,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -132,6 +134,10 @@ pub struct NewBatch {
     pub instructor_id: Option<Uuid>,
     /// `None` takes the room's capacity, or no limit without a room.
     pub capacity: Option<i32>,
+    /// Max booked/walk-in drop-in guests per meeting. `None` lets drop-ins
+    /// take any free seat up to `capacity`; `0` closes drop-ins.
+    #[serde(default)]
+    pub drop_in_capacity: Option<i32>,
     /// `None` means today.
     pub starts_on: Option<Date>,
     pub ends_on: Option<Date>,
@@ -148,6 +154,8 @@ pub struct BatchEdit {
     pub room_id: Option<Uuid>,
     pub instructor_id: Option<Uuid>,
     pub capacity: Option<i32>,
+    #[serde(default)]
+    pub drop_in_capacity: Option<i32>,
     pub starts_on: Date,
     pub ends_on: Option<Date>,
     pub active: bool,
@@ -167,13 +175,15 @@ struct Checked {
     name: String,
     style: Option<String>,
     capacity: Option<i32>,
+    drop_in_capacity: Option<i32>,
     starts_on: Date,
     slots: Vec<Slot>,
 }
 
 const SUMMARY_SELECT: &str = "
     SELECT b.id, b.org_id, b.branch_id, b.room_id, b.instructor_id, b.name, b.style,
-           b.capacity, b.starts_on, b.ends_on, b.active, b.created_at, b.updated_at,
+           b.capacity, b.drop_in_capacity, b.starts_on, b.ends_on, b.active, b.version,
+           b.created_at, b.updated_at,
            br.name AS branch_name, r.name AS room_name, st.name AS instructor_name,
            (SELECT count(*) FROM enrollments e
              WHERE e.org_id = b.org_id AND e.batch_id = b.id AND e.ended_on IS NULL) AS enrolled
@@ -246,6 +256,7 @@ pub async fn create(tx: &mut TenantTx, actor: Actor, new: NewBatch) -> Result<Ba
             room_id: new.room_id,
             instructor_id: new.instructor_id,
             capacity: new.capacity,
+            drop_in_capacity: new.drop_in_capacity,
             starts_on: new.starts_on.unwrap_or(today),
             ends_on: new.ends_on,
             active: true,
@@ -256,8 +267,8 @@ pub async fn create(tx: &mut TenantTx, actor: Actor, new: NewBatch) -> Result<Ba
 
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO batches
-            (org_id, branch_id, room_id, instructor_id, name, style, capacity, starts_on, ends_on)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            (org_id, branch_id, room_id, instructor_id, name, style, capacity, drop_in_capacity, starts_on, ends_on)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING id",
     )
     .bind(tx.org_id())
@@ -267,6 +278,7 @@ pub async fn create(tx: &mut TenantTx, actor: Actor, new: NewBatch) -> Result<Ba
     .bind(&checked.name)
     .bind(&checked.style)
     .bind(checked.capacity)
+    .bind(checked.drop_in_capacity)
     .bind(checked.starts_on)
     .bind(new.ends_on)
     .fetch_one(tx.conn())
@@ -293,18 +305,34 @@ pub async fn update(
     id: Uuid,
     edit: BatchEdit,
 ) -> Result<BatchDetail> {
+    update_with_version(tx, actor, id, edit, None).await
+}
+
+/// Replace a class with optional optimistic locking `expected_version`.
+pub async fn update_with_version(
+    tx: &mut TenantTx,
+    actor: Actor,
+    id: Uuid,
+    edit: BatchEdit,
+    expected_version: Option<i32>,
+) -> Result<BatchDetail> {
     actor.require(Capability::ManageClasses)?;
     tx.lock_studio("schedule").await?;
     // Lock the class row too, so an enrollment can't slip in while the
     // capacity is being lowered.
     let before = sqlx::query_as::<_, Batch>(
         "SELECT id, org_id, branch_id, room_id, instructor_id, name, style, capacity,
-                starts_on, ends_on, active, created_at, updated_at
+                drop_in_capacity, starts_on, ends_on, active, version, created_at, updated_at
            FROM batches WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_one(tx.conn())
     .await?;
+    if expected_version.is_some_and(|v| v != before.version) {
+        return Err(Error::Conflict(
+            "Someone else edited this class just now. Reload and try again.".into(),
+        ));
+    }
 
     let checked = check(
         tx,
@@ -316,6 +344,7 @@ pub async fn update(
             room_id: edit.room_id,
             instructor_id: edit.instructor_id,
             capacity: edit.capacity,
+            drop_in_capacity: edit.drop_in_capacity,
             starts_on: edit.starts_on,
             ends_on: edit.ends_on,
             active: edit.active,
@@ -348,7 +377,8 @@ pub async fn update(
     sqlx::query(
         "UPDATE batches
             SET branch_id = $2, room_id = $3, instructor_id = $4, name = $5, style = $6,
-                capacity = $7, starts_on = $8, ends_on = $9, active = $10, updated_at = now()
+                capacity = $7, drop_in_capacity = $8, starts_on = $9, ends_on = $10,
+                active = $11, version = version + 1, updated_at = now()
           WHERE id = $1",
     )
     .bind(id)
@@ -358,6 +388,7 @@ pub async fn update(
     .bind(&checked.name)
     .bind(&checked.style)
     .bind(checked.capacity)
+    .bind(checked.drop_in_capacity)
     .bind(checked.starts_on)
     .bind(edit.ends_on)
     .bind(edit.active)
@@ -419,6 +450,7 @@ struct Fields<'a> {
     room_id: Option<Uuid>,
     instructor_id: Option<Uuid>,
     capacity: Option<i32>,
+    drop_in_capacity: Option<i32>,
     starts_on: Date,
     ends_on: Option<Date>,
     active: bool,
@@ -430,6 +462,7 @@ async fn check(tx: &mut TenantTx, id: Option<Uuid>, f: Fields<'_>) -> Result<Che
     let name = validate::required(f.name, 80, "Class names")?;
     let style = validate::optional(f.style, 40, "Dance style")?;
     let mut capacity = validate::range(f.capacity, 1, 500, "Class capacity")?;
+    let drop_in_capacity = validate::range(f.drop_in_capacity, 0, 500, "Drop-in spots")?;
     if f.ends_on.is_some_and(|end| end < f.starts_on) {
         return Err(Error::Invalid(
             "The last day can't be before the first day.".into(),
@@ -478,6 +511,13 @@ async fn check(tx: &mut TenantTx, id: Option<Uuid>, f: Fields<'_>) -> Result<Che
         }
         room_name = Some(rname);
     }
+    if let (Some(dc), Some(cap)) = (drop_in_capacity, capacity) {
+        if dc > cap {
+            return Err(Error::Invalid(
+                "Drop-in spots can't be more than the class capacity.".into(),
+            ));
+        }
+    }
 
     if let Some(instructor_id) = f.instructor_id {
         let person: Option<(String, bool)> =
@@ -515,6 +555,7 @@ async fn check(tx: &mut TenantTx, id: Option<Uuid>, f: Fields<'_>) -> Result<Che
         name,
         style,
         capacity,
+        drop_in_capacity,
         starts_on: f.starts_on,
         slots,
     })
@@ -581,7 +622,7 @@ async fn clash(
     // Two time ranges overlap when each starts before the other ends.
     // Two date ranges overlap per Postgres's `&&` on daterange; a NULL end
     // means "no end".
-    let found: Option<(String, bool, Option<String>, i16, Time, Time)> = sqlx::query_as(
+    let mut found: Option<(String, bool, Option<String>, i16, Time, Time)> = sqlx::query_as(
         "SELECT b.name,
                 ($2::uuid IS NOT NULL AND b.room_id = $2) AS same_room,
                 st.name,
@@ -609,6 +650,40 @@ async fn clash(
     .bind(ends_on)
     .fetch_optional(tx.conn())
     .await?;
+
+    if found.is_none() {
+        let manual: Option<(String, bool, Option<String>, i16, Time, Time)> = sqlx::query_as(
+            "SELECT b.name,
+                    coalesce($2::uuid IS NOT NULL AND s.room_id = $2, false) AS same_room,
+                    st.name,
+                    c.weekday, s.starts_at, s.ends_at
+               FROM sessions s
+               JOIN batches b ON b.org_id = s.org_id AND b.id = s.batch_id
+               LEFT JOIN staff st ON st.org_id = s.org_id AND st.id = s.instructor_id
+               JOIN unnest($5::int2[], $6::time[], $7::time[]) AS c(weekday, starts_at, ends_at)
+                 ON c.weekday = extract(isodow FROM s.on_date)::int
+                AND s.starts_at < c.ends_at AND c.starts_at < s.ends_at
+              WHERE s.status = 'scheduled' AND s.manual
+                AND s.batch_id IS DISTINCT FROM $1
+                AND s.on_date >= $4::date
+                AND ($8::date IS NULL OR s.on_date <= $8::date)
+                AND (($2::uuid IS NOT NULL AND s.room_id = $2)
+                     OR ($3::uuid IS NOT NULL AND s.instructor_id = $3))
+              ORDER BY same_room DESC, s.on_date, s.starts_at
+              LIMIT 1",
+        )
+        .bind(id)
+        .bind(room_id)
+        .bind(instructor_id)
+        .bind(starts_on)
+        .bind(&weekdays)
+        .bind(&starts)
+        .bind(&ends)
+        .bind(ends_on)
+        .fetch_optional(tx.conn())
+        .await?;
+        found = manual;
+    }
 
     Ok(
         found.map(|(other, same_room, teacher, weekday, starts_at, ends_at)| {

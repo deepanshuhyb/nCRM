@@ -38,13 +38,16 @@ export function MonthlyFeesSetup({ feesFrom, dueDay, today }: { feesFrom: string
   const [from, setFrom] = useState(feesFrom ?? thisMonth);
   const [day, setDay] = useState(String(dueDay));
   const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   async function save(next: { fees_from: string | null }) {
     setError(null);
+    setSaved(null);
     setBusy(true);
     try {
       await apiSend("PUT", "/fees/settings", { fees_from: next.fees_from, fee_due_day: Number(day) });
+      setSaved(next.fees_from === null ? "Monthly fee generation stopped." : "Monthly fee settings saved.");
       router.refresh();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Something went wrong. Try again.");
@@ -105,6 +108,9 @@ export function MonthlyFeesSetup({ feesFrom, dueDay, today }: { feesFrom: string
           <p role="alert" className="field-error m-0 min-h-[1.2em]">
             {error}
           </p>
+          <p role="status" className="accent-text m-0 text-sm font-semibold empty:hidden">
+            {saved}
+          </p>
         </form>
       </section>
     );
@@ -121,6 +127,9 @@ export function MonthlyFeesSetup({ feesFrom, dueDay, today }: { feesFrom: string
         <p className="soft m-0 text-sm">A new due day applies to fees created from now on.</p>
         <p role="alert" className="field-error m-0 min-h-[1.2em]">
           {error}
+        </p>
+        <p role="status" className="accent-text m-0 text-sm font-semibold empty:hidden">
+          {saved}
         </p>
         <button type="button" className="btn btn-quiet self-start px-0" disabled={busy} onClick={() => save({ fees_from: null })}>
           Stop creating monthly fees

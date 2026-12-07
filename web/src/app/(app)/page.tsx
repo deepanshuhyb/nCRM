@@ -3,6 +3,7 @@ import Link from "next/link";
 
 import { Bars, Flow, Meter, Ranked, type Bar } from "@/components/graphs";
 import { Icon } from "@/components/icons";
+import { SetupChecklist, type SetupStep } from "@/components/setup-checklist";
 import { EmptyState, Page, PageHeader, SectionHeader, Stat } from "@/components/ui";
 import {
   getAttendanceAlerts,
@@ -148,14 +149,50 @@ export default async function HomePage() {
   const dayMax = collection ? Math.max(1, ...collection.days.map((d) => d.collected_paise)) : 1;
 
   // -------------------------------------------------------------- setup
-  const steps = [
-    { title: "Add your branches", done: summary.branches > 0, href: can.has("manage_branches") ? "/branches" : null, action: "Add branches" },
-    { title: "Add teachers and front desk", done: summary.active_team > 1, href: can.has("manage_staff") ? "/team" : null, action: "Add people" },
-    { title: "Set up classes", done: summary.classes > 0, href: can.has("manage_classes") ? "/classes/new" : null, action: "Add a class" },
-    { title: "Set prices and packs", done: summary.plans > 0, href: can.has("manage_classes") ? "/classes/plans" : null, action: "Set prices" },
-    { title: "Add students", done: summary.active_students > 0, href: can.has("manage_students") ? "/students/new" : null, action: "Add a student" },
+  const setupPlanFirst = summary.plans === 0;
+  const steps: SetupStep[] = [
+    {
+      title: "Add first branch & rooms",
+      detail: "Set up at least one studio location and room capacity.",
+      done: summary.branches > 0,
+      href: can.has("manage_branches") ? "/branches" : null,
+      action: "Add branch",
+    },
+    {
+      title: "Create pricing plan & class",
+      detail: "Add a monthly fee or pack, then schedule your first recurring class.",
+      done: summary.plans > 0 && summary.classes > 0,
+      href: can.has("manage_classes")
+        ? setupPlanFirst
+          ? "/classes/plans"
+          : "/classes/new"
+        : null,
+      action: setupPlanFirst ? "Set prices" : "Add a class",
+      secondaryHref:
+        can.has("manage_classes") && setupPlanFirst ? "/classes/new" : null,
+      secondaryAction: "Add a class",
+    },
+    {
+      title: "Add or import students",
+      detail: "Upload an existing spreadsheet or enroll your first student manually.",
+      done: summary.active_students > 0,
+      href: can.has("manage_students") ? "/students/import" : null,
+      action: "Import sheet",
+      secondaryHref: can.has("manage_students") ? "/students/new" : null,
+      secondaryAction: "Add student",
+    },
+    {
+      title: "Connect WhatsApp & fee setup",
+      detail: "Link your WhatsApp Business number and configure reminders or GST.",
+      done: studio.whatsapp_connected,
+      href: can.has("manage_billing") ? "/studio" : null,
+      action: "Connect WhatsApp",
+      secondaryHref: can.has("manage_fees") ? "/fees" : null,
+      secondaryAction: "Fee setup",
+    },
   ];
-  const remaining = steps.filter((s) => !s.done).length;
+  const needsOnboarding =
+    summary.branches === 0 || summary.classes === 0 || summary.active_students === 0 || !studio.whatsapp_connected;
 
   const n = summary.classes_today;
   return (
@@ -188,32 +225,8 @@ export default async function HomePage() {
           }
         />
 
-        {remaining > 0 ? (
-          <section aria-labelledby="setup-title" className="panel flex flex-col gap-3 p-5 sm:p-6">
-            <SectionHeader
-              id="setup-title"
-              title={`${remaining} ${remaining === 1 ? "step" : "steps"} to get ${studio.org_name} running`}
-              aside={`${steps.length - remaining} of ${steps.length} done`}
-            />
-            <ol className="m-0 flex list-none flex-col gap-1.5 p-0">
-              {steps.map((s) => (
-                <li key={s.title} className="row flex min-h-[56px] items-center gap-3 px-3 py-2">
-                  <span className={`flex size-7 shrink-0 items-center justify-center rounded-full ${s.done ? "tag-good" : "tag-quiet"}`}>
-                    {s.done ? <Icon name="check" size={16} /> : null}
-                  </span>
-                  <span className={`min-w-0 flex-1 font-semibold ${s.done ? "muted" : ""}`}>
-                    {s.title}
-                    <span className="sr-only">{s.done ? " (done)" : " (to do)"}</span>
-                  </span>
-                  {!s.done && s.href ? (
-                    <Link href={s.href} className="btn btn-dark min-h-[40px]">
-                      {s.action}
-                    </Link>
-                  ) : null}
-                </li>
-              ))}
-            </ol>
-          </section>
+        {needsOnboarding ? (
+          <SetupChecklist orgId={studio.org_id} orgName={studio.org_name} steps={steps} />
         ) : null}
 
         <div className="grid grid-cols-1 gap-[18px] lg:grid-cols-3">

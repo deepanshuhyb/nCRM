@@ -58,6 +58,14 @@ Rust and Postgres internals: explain the why, not only the what.
 
 ## Before every commit
 
+Follow `.agents/skills/test-based-phases/SKILL.md`: re-question each requirement and diff, write failing tests first (including refusal cases), and run the full phase-exit suite after your final edit before ticking `docs/PLAN.md`:
+
+```sh
+./.agents/skills/test-based-phases/scripts/verify-phase.sh
+```
+
+Or run the checks individually:
+
 ```sh
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings

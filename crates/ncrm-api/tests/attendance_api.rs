@@ -246,3 +246,240 @@ async fn a_day_of_attendance(pool: PgPool) {
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn future_bookings_reschedule_and_breaks_through_http(pool: PgPool) {
+    let alpha = studio(&pool, "alpha").await;
+    for (phone, role) in [
+        (OWNER, StaffRole::Owner),
+        (DESK, StaffRole::FrontDesk),
+        (TEACHER, StaffRole::Instructor),
+    ] {
+        hire(&pool, &alpha, phone, role).await;
+    }
+    branch(&pool, &alpha, "North").await;
+    let beta = studio(&pool, "beta").await;
+    hire(&pool, &beta, ELSEWHERE, StaffRole::Owner).await;
+    let app = TestApp::new(pool.clone());
+    let owner = app.sign_in(OWNER).await.1;
+    let desk = app.sign_in(DESK).await.1;
+    let teacher = app.sign_in(TEACHER).await.1;
+    let elsewhere = app.sign_in(ELSEWHERE).await.1;
+
+    let get = |path: String, who: String| {
+        let app = &app;
+        async move { app.call(Method::GET, &path, None, Some(&who)).await }
+    };
+    let send = |method: Method, path: String, body: Option<Value>, who: String| {
+        let app = &app;
+        async move { app.call(method, &path, body, Some(&who)).await }
+    };
+
+    let branches = get("/branches".into(), owner.clone()).await.json;
+    let north = branches[0]["id"].as_str().unwrap().to_string();
+    let room = send(
+        Method::POST,
+        format!("/branches/{north}/rooms"),
+        Some(json!({ "name": "Main Hall", "capacity": 10 })),
+        owner.clone(),
+    )
+    .await
+    .json["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let slots: Vec<Value> = (1..=7)
+        .map(|d| json!({ "weekday": d, "starts_at": "18:00", "ends_at": "19:00" }))
+        .collect();
+    let batch = send(
+        Method::POST,
+        "/batches".into(),
+        Some(json!({
+            "name": "Salsa",
+            "branch_id": north,
+            "room_id": room,
+            "capacity": 2,
+            "drop_in_capacity": 1,
+            "slots": slots
+        })),
+        owner.clone(),
+    )
+    .await
+    .json["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let today = get("/summary".into(), desk.clone()).await.json["today"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let today_d = time::Date::parse(
+        &today,
+        &time::format_description::well_known::Iso8601::DEFAULT,
+    )
+    .unwrap();
+    let tomorrow = (today_d + time::Duration::days(1)).to_string();
+    let day_after = (today_d + time::Duration::days(2)).to_string();
+
+    let s_member = send(
+        Method::POST,
+        "/students".into(),
+        Some(json!({ "name": "Mira" })),
+        desk.clone(),
+    )
+    .await
+    .json["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    send(
+        Method::POST,
+        format!("/students/{s_member}/enrollments"),
+        Some(json!({ "batch_id": batch })),
+        desk.clone(),
+    )
+    .await;
+    let s_guest1 = send(
+        Method::POST,
+        "/students".into(),
+        Some(json!({ "name": "Rohan" })),
+        desk.clone(),
+    )
+    .await
+    .json["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let s_guest2 = send(
+        Method::POST,
+        "/students".into(),
+        Some(json!({ "name": "Tina" })),
+        desk.clone(),
+    )
+    .await
+    .json["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Extra session endpoint & role check.
+    assert_eq!(
+        send(
+            Method::POST,
+            "/sessions".into(),
+            Some(json!({
+                "batch_id": batch,
+                "on_date": day_after,
+                "starts_at": "16:00",
+                "ends_at": "17:00"
+            })),
+            teacher.clone()
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    let extra = send(
+        Method::POST,
+        "/sessions".into(),
+        Some(json!({
+            "batch_id": batch,
+            "on_date": day_after,
+            "starts_at": "16:00",
+            "ends_at": "17:00"
+        })),
+        desk.clone(),
+    )
+    .await;
+    assert_eq!(extra.status, StatusCode::CREATED, "{:?}", extra.json);
+    let extra_id = extra.json["id"].as_str().unwrap().to_string();
+
+    // Reschedule endpoint & clash check.
+    let resched = send(
+        Method::PUT,
+        format!("/sessions/{extra_id}"),
+        Some(json!({
+            "on_date": day_after,
+            "starts_at": "16:30",
+            "ends_at": "17:30",
+            "room_id": room,
+            "instructor_id": null
+        })),
+        desk.clone(),
+    )
+    .await;
+    assert_eq!(resched.status, StatusCode::OK, "{:?}", resched.json);
+    assert_eq!(resched.json["starts_at"], "16:30");
+
+    // Future day booking + waitlist + promotion + alerts safety.
+    let fut = get(format!("/sessions?date={tomorrow}"), desk.clone()).await;
+    assert_eq!(fut.status, StatusCode::OK, "{:?}", fut.json);
+    let fut_id = fut.json[0]["id"].as_str().unwrap().to_string();
+    let b1 = send(
+        Method::POST,
+        format!("/sessions/{fut_id}/bookings"),
+        Some(json!({ "student_id": s_guest1 })),
+        desk.clone(),
+    )
+    .await;
+    assert_eq!(b1.status, StatusCode::CREATED, "{:?}", b1.json);
+    assert_eq!(b1.json["booking"]["status"], "booked");
+    let b1_id = b1.json["booking"]["id"].as_str().unwrap().to_string();
+    let b2 = send(
+        Method::POST,
+        format!("/sessions/{fut_id}/bookings"),
+        Some(json!({ "student_id": s_guest2 })),
+        desk.clone(),
+    )
+    .await;
+    assert_eq!(b2.status, StatusCode::CREATED, "{:?}", b2.json);
+    assert_eq!(b2.json["booking"]["status"], "waitlisted");
+
+    // Cancel booking 1 -> booking 2 promoted.
+    let del_b1 = send(
+        Method::DELETE,
+        format!("/bookings/{b1_id}"),
+        None,
+        desk.clone(),
+    )
+    .await;
+    assert_eq!(del_b1.status, StatusCode::OK, "{:?}", del_b1.json);
+    assert_eq!(del_b1.json["promoted_student_id"], s_guest2);
+
+    // Student break API & role checks + cross-studio 404.
+    assert_eq!(
+        send(
+            Method::POST,
+            format!("/students/{s_member}/breaks"),
+            Some(json!({ "starts_on": today, "ends_on": tomorrow, "reason": "Holiday" })),
+            teacher.clone()
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    let br = send(
+        Method::POST,
+        format!("/students/{s_member}/breaks"),
+        Some(json!({ "starts_on": today, "ends_on": tomorrow, "reason": "Holiday" })),
+        desk.clone(),
+    )
+    .await;
+    assert_eq!(br.status, StatusCode::CREATED, "{:?}", br.json);
+    let br_id = br.json["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        get(format!("/students/{s_member}/breaks"), elsewhere.clone())
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let del_br = send(
+        Method::DELETE,
+        format!("/breaks/{br_id}"),
+        None,
+        desk.clone(),
+    )
+    .await;
+    assert_eq!(del_br.status, StatusCode::OK, "{:?}", del_br.json);
+}

@@ -24,6 +24,9 @@ pub enum Error {
     #[error("not allowed")]
     Forbidden,
 
+    #[error("{0}")]
+    PaymentRequired(String),
+
     /// The sign-in code is wrong, expired or already used. Deliberately one
     /// error for all three, so guesses learn nothing.
     #[error("that code is wrong or has expired")]
@@ -81,8 +84,21 @@ fn unique_message(constraint: &str) -> &'static str {
         "plans_org_id_name_key" => "There's already a plan with that name.",
         "enrollments_one_open" => "They're already in that class.",
         "organizations_slug_key" => "That studio address is taken.",
+        "organizations_wa_number_unique" => {
+            "That WhatsApp number already belongs to another studio."
+        }
+        "organizations_meta_page_unique" => "That Meta Page ID already belongs to another studio.",
+        "organizations_ig_account_unique" => {
+            "That Instagram account already belongs to another studio."
+        }
         "charges_one_per_month" => "That month's fee already exists for this class.",
         "payments_org_id_receipt_no_key" => "That receipt number was just taken. Try again.",
+        "sessions_org_id_batch_id_on_date_starts_at_key" | "sessions_origin_uniq" => {
+            "This class already has a meeting at that time."
+        }
+        "session_bookings_active_uniq" => {
+            "They're already booked or on the waitlist for this class."
+        }
         _ => "That already exists.",
     }
 }
@@ -97,7 +113,10 @@ fn check_message(constraint: &str) -> &'static str {
         "students_left_after_joining" => "They can't have left before they joined.",
         "payment_allocations_bounds" => "That's more than is left to pay.",
         "payment_allocations_voided" => "That payment or charge was cancelled.",
+        "charge_adjustments_bounds" => "That's more than is left open on this charge.",
+        "charge_adjustments_voided" => "A cancelled charge can't be discounted.",
         "fees_void_is_final" => "That was already cancelled and can't be changed.",
+        "contacts_unlinked_before_delete" => "Move or unlink this contact's students first.",
         _ => "Some of that isn't allowed. Check the values and try again.",
     }
 }

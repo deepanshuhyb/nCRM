@@ -9,13 +9,13 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use time::{Date, OffsetDateTime};
+use time::{Date, Month, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::access::{Actor, Capability};
 use crate::audit::{self, NewAuditEntry};
 use crate::db::TenantTx;
-use crate::{phone, Error, Result};
+use crate::{phone, validate, Error, Result};
 
 /// Most contacts one student can have.
 pub const MAX_CONTACTS: usize = 4;
@@ -65,6 +65,79 @@ pub struct Student {
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
+    pub version: i32,
+    pub parental_consent_status: String,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub erased_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct ParentalConsent {
+    pub id: Uuid,
+    pub student_id: Uuid,
+    pub guardian_contact_id: Option<Uuid>,
+    pub method: String,
+    pub status: String,
+    pub proof_note: Option<String>,
+    pub recorded_by: Uuid,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConsentRequest {
+    #[serde(default)]
+    pub guardian_contact_id: Option<Uuid>,
+    pub method: String,
+    pub status: String,
+    #[serde(default)]
+    pub proof_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct ErasureJob {
+    pub id: Uuid,
+    pub student_id: Uuid,
+    pub requested_by: Uuid,
+    pub reason: String,
+    pub status: String,
+    pub contacts_removed: i32,
+    #[serde(with = "time::serde::rfc3339")]
+    pub executed_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewErasure {
+    pub student_id: Uuid,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct StudentProgress {
+    pub id: Uuid,
+    pub student_id: Uuid,
+    pub batch_id: Option<Uuid>,
+    pub batch_name: Option<String>,
+    pub recorded_by: Uuid,
+    pub recorded_by_name: String,
+    pub skill: String,
+    pub level: String,
+    pub notes: Option<String>,
+    pub recorded_on: Date,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewProgress {
+    #[serde(default)]
+    pub batch_id: Option<Uuid>,
+    pub skill: String,
+    pub level: String,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub recorded_on: Option<Date>,
 }
 
 /// A contact as linked to one student.
@@ -87,6 +160,25 @@ pub struct StudentDetail {
 }
 
 /// One row of the students list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct ContactSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub phone: String,
+    pub student_count: i64,
+    pub student_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RenameContact {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MergeContacts {
+    pub source_contact_id: Uuid,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
 pub struct StudentListItem {
     pub id: Uuid,
@@ -153,7 +245,8 @@ pub struct ListQuery {
 
 const STUDENT_COLUMNS: &str =
     "id, org_id, branch_id, name, date_of_birth, status, notes, joined_on,
-     studio_date(org_id, created_at) AS entered_on, created_at, updated_at";
+     studio_date(org_id, created_at) AS entered_on, created_at, updated_at,
+     version, parental_consent_status, erased_at";
 
 /// Add a student with their contacts.
 pub async fn create(tx: &mut TenantTx, actor: Actor, new: NewStudent) -> Result<StudentDetail> {
@@ -176,11 +269,18 @@ pub(crate) async fn create_via(
     check_dates(new.date_of_birth, joined_on, today)?;
     let notes = clean_notes(new.notes)?;
     let contacts = clean_contacts(new.contacts)?;
+    let consent_status = if is_minor(new.date_of_birth, today) {
+        "pending"
+    } else {
+        "not_required"
+    };
 
     let org_id = tx.org_id();
+    crate::billing::enforce_student_quota(tx, 1).await?;
     let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO students (org_id, branch_id, name, date_of_birth, notes, joined_on)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO students
+            (org_id, branch_id, name, date_of_birth, notes, joined_on, parental_consent_status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING id",
     )
     .bind(org_id)
@@ -189,6 +289,7 @@ pub(crate) async fn create_via(
     .bind(new.date_of_birth)
     .bind(notes)
     .bind(joined_on)
+    .bind(consent_status)
     .fetch_one(tx.conn())
     .await?;
 
@@ -311,22 +412,67 @@ pub async fn update(
     id: Uuid,
     edit: StudentEdit,
 ) -> Result<StudentDetail> {
+    update_with_version(tx, actor, id, edit, None).await
+}
+
+/// Replace a student's profile with optional optimistic locking `expected_version`.
+pub async fn update_with_version(
+    tx: &mut TenantTx,
+    actor: Actor,
+    id: Uuid,
+    edit: StudentEdit,
+    expected_version: Option<i32>,
+) -> Result<StudentDetail> {
     actor.require(Capability::ManageStudents)?;
     let name = clean_name(&edit.name)?;
     let today = tx.studio_today().await?;
     check_dates(edit.date_of_birth, edit.joined_on, today)?;
     let notes = clean_notes(edit.notes)?;
 
-    let before = get(tx, id).await?.student;
-    sqlx::query(
+    let before = sqlx::query_as::<_, Student>(sqlx::AssertSqlSafe(format!(
+        "SELECT {STUDENT_COLUMNS} FROM students WHERE id = $1 FOR UPDATE"
+    )))
+    .bind(id)
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or(Error::NotFound)?;
+
+    if before.erased_at.is_some() {
+        return Err(Error::Invalid(
+            "This person's record was erased and cannot be edited.".into(),
+        ));
+    }
+    if expected_version.is_some_and(|v| v != before.version) {
+        return Err(Error::Conflict(
+            "Someone else edited this student just now. Reload and try again.".into(),
+        ));
+    }
+    if before.status != StudentStatus::Active && edit.status == StudentStatus::Active {
+        crate::billing::enforce_student_quota(tx, 1).await?;
+    }
+
+    let consent_status = if is_minor(edit.date_of_birth, today) {
+        if before.parental_consent_status == "not_required" {
+            "pending".to_string()
+        } else {
+            before.parental_consent_status.clone()
+        }
+    } else if before.parental_consent_status == "pending" {
+        "not_required".to_string()
+    } else {
+        before.parental_consent_status.clone()
+    };
+
+    let done = sqlx::query(
         "UPDATE students
             SET name = $2, date_of_birth = $3, branch_id = $4, status = $5, notes = $6,
-                joined_on = $7, updated_at = now(),
+                joined_on = $7, updated_at = now(), version = version + 1,
+                parental_consent_status = $9,
                 -- The day they left: set once when the status becomes
                 -- 'left', kept through later edits, cleared if they return.
                 left_on = CASE WHEN $5 = 'left'::student_status
                                THEN greatest(coalesce(left_on, $8), $7) END
-          WHERE id = $1",
+          WHERE id = $1 AND ($10::integer IS NULL OR version = $10)",
     )
     .bind(id)
     .bind(&name)
@@ -336,8 +482,15 @@ pub async fn update(
     .bind(&notes)
     .bind(edit.joined_on)
     .bind(today)
+    .bind(&consent_status)
+    .bind(expected_version)
     .execute(tx.conn())
     .await?;
+    if done.rows_affected() == 0 {
+        return Err(Error::Conflict(
+            "Someone else edited this student just now. Reload and try again.".into(),
+        ));
+    }
 
     // Someone who leaves the studio leaves their classes too. (On a break,
     // they keep their place.)
@@ -489,6 +642,192 @@ pub async fn count_active(tx: &mut TenantTx) -> Result<i64> {
     Ok(n)
 }
 
+async fn get_contact(tx: &mut TenantTx, id: Uuid) -> Result<ContactSummary> {
+    sqlx::query_as::<_, ContactSummary>(
+        "SELECT c.id, c.name, c.phone,
+                count(sc.student_id)::bigint AS student_count,
+                coalesce(array_agg(s.name ORDER BY s.name) FILTER (WHERE s.id IS NOT NULL), '{}'::text[]) AS student_names
+           FROM contacts c
+           LEFT JOIN student_contacts sc ON sc.org_id = c.org_id AND sc.contact_id = c.id
+           LEFT JOIN students s ON s.org_id = sc.org_id AND s.id = sc.student_id
+          WHERE c.id = $1
+          GROUP BY c.id",
+    )
+    .bind(id)
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or(Error::NotFound)
+}
+
+/// Search contacts in this studio by name or 4+ phone digits.
+pub async fn list_contacts(
+    tx: &mut TenantTx,
+    actor: Actor,
+    q: Option<&str>,
+) -> Result<Vec<ContactSummary>> {
+    actor.require(Capability::ManageStudents)?;
+    let q = q.map(str::trim).filter(|s| !s.is_empty());
+    if q.is_some_and(|s| s.chars().count() > 80) {
+        return Err(Error::Invalid("Search for at most 80 characters.".into()));
+    }
+    let name_pattern = q.map(|s| escape_like(&s.to_lowercase()));
+    let digits: Option<String> = q
+        .map(|s| s.chars().filter(char::is_ascii_digit).collect::<String>())
+        .filter(|d| d.len() >= 4);
+
+    let rows = sqlx::query_as::<_, ContactSummary>(
+        "SELECT c.id, c.name, c.phone,
+                count(sc.student_id)::bigint AS student_count,
+                coalesce(array_agg(s.name ORDER BY s.name) FILTER (WHERE s.id IS NOT NULL), '{}'::text[]) AS student_names
+           FROM contacts c
+           LEFT JOIN student_contacts sc ON sc.org_id = c.org_id AND sc.contact_id = c.id
+           LEFT JOIN students s ON s.org_id = sc.org_id AND s.id = sc.student_id
+          WHERE ($1::text IS NULL
+                 OR lower(c.name) LIKE '%' || $1 || '%' ESCAPE '\\'
+                 OR ($2::text IS NOT NULL AND c.phone LIKE '%' || $2 || '%'))
+          GROUP BY c.id
+          ORDER BY lower(c.name), c.id
+          LIMIT 100",
+    )
+    .bind(&name_pattern)
+    .bind(&digits)
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
+/// Rename a contact across all students linked to it.
+pub async fn rename_contact(
+    tx: &mut TenantTx,
+    actor: Actor,
+    contact_id: Uuid,
+    name: &str,
+) -> Result<ContactSummary> {
+    actor.require(Capability::ManageStudents)?;
+    let name = clean_name(name)?;
+    let updated: Option<Uuid> =
+        sqlx::query_scalar("UPDATE contacts SET name = $2 WHERE id = $1 RETURNING id")
+            .bind(contact_id)
+            .bind(&name)
+            .fetch_optional(tx.conn())
+            .await?;
+    if updated.is_none() {
+        return Err(Error::NotFound);
+    }
+
+    audit::record(
+        tx,
+        NewAuditEntry {
+            actor_staff_id: Some(actor.staff_id),
+            action: "contact.renamed".into(),
+            entity: "contact".into(),
+            entity_id: Some(contact_id),
+            detail: json!({ "changed": ["name"] }),
+        },
+    )
+    .await?;
+    get_contact(tx, contact_id).await
+}
+
+/// Merge `source_id` into `keep_id`, moving every student link without
+/// duplicating `(student_id, contact_id)` or violating primary uniqueness,
+/// then delete the now-unlinked `source_id`.
+pub async fn merge_contacts(
+    tx: &mut TenantTx,
+    actor: Actor,
+    keep_id: Uuid,
+    source_id: Uuid,
+) -> Result<ContactSummary> {
+    actor.require(Capability::ManageStudents)?;
+    if keep_id == source_id {
+        return Err(Error::Invalid("Choose two different contacts.".into()));
+    }
+    let (first, second) = if keep_id < source_id {
+        (keep_id, source_id)
+    } else {
+        (source_id, keep_id)
+    };
+    let locked: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM contacts WHERE id IN ($1, $2) ORDER BY id FOR UPDATE")
+            .bind(first)
+            .bind(second)
+            .fetch_all(tx.conn())
+            .await?;
+    if locked.len() != 2 {
+        return Err(Error::NotFound);
+    }
+
+    let source_links: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT student_id, is_primary FROM student_contacts
+          WHERE contact_id = $1 ORDER BY created_at, student_id",
+    )
+    .bind(source_id)
+    .fetch_all(tx.conn())
+    .await?;
+
+    let mut moved = 0usize;
+    for (student_id, src_primary) in source_links {
+        let keep_primary: Option<bool> = sqlx::query_scalar(
+            "SELECT is_primary FROM student_contacts WHERE student_id = $1 AND contact_id = $2",
+        )
+        .bind(student_id)
+        .bind(keep_id)
+        .fetch_optional(tx.conn())
+        .await?;
+        match keep_primary {
+            Some(already_primary) => {
+                sqlx::query(
+                    "DELETE FROM student_contacts WHERE student_id = $1 AND contact_id = $2",
+                )
+                .bind(student_id)
+                .bind(source_id)
+                .execute(tx.conn())
+                .await?;
+                if src_primary && !already_primary {
+                    sqlx::query(
+                        "UPDATE student_contacts SET is_primary = true
+                          WHERE student_id = $1 AND contact_id = $2",
+                    )
+                    .bind(student_id)
+                    .bind(keep_id)
+                    .execute(tx.conn())
+                    .await?;
+                }
+            }
+            None => {
+                sqlx::query(
+                    "UPDATE student_contacts SET contact_id = $3
+                      WHERE student_id = $1 AND contact_id = $2",
+                )
+                .bind(student_id)
+                .bind(source_id)
+                .bind(keep_id)
+                .execute(tx.conn())
+                .await?;
+                moved += 1;
+            }
+        }
+    }
+
+    sqlx::query("DELETE FROM contacts WHERE id = $1")
+        .bind(source_id)
+        .execute(tx.conn())
+        .await?;
+
+    audit::record(
+        tx,
+        NewAuditEntry {
+            actor_staff_id: Some(actor.staff_id),
+            action: "contact.merged".into(),
+            entity: "contact".into(),
+            entity_id: Some(keep_id),
+            detail: json!({ "merged_contact_id": source_id, "students_moved": moved }),
+        },
+    )
+    .await?;
+    get_contact(tx, keep_id).await
+}
+
 async fn link_contact(tx: &mut TenantTx, student_id: Uuid, c: &NewContact) -> Result<()> {
     let org_id = tx.org_id();
     // Reuse the contact if this number already exists in the studio. The
@@ -516,6 +855,475 @@ async fn link_contact(tx: &mut TenantTx, student_id: Uuid, c: &NewContact) -> Re
     .execute(tx.conn())
     .await?;
     Ok(())
+}
+
+fn is_minor(dob: Option<Date>, today: Date) -> bool {
+    let Some(d) = dob else { return false };
+    let y = d.year() + 18;
+    let bd = if d.month() == Month::February && d.day() == 29 && !time::util::is_leap_year(y) {
+        Date::from_calendar_date(y, Month::March, 1)
+    } else {
+        Date::from_calendar_date(y, d.month(), d.day())
+    };
+    bd.is_ok_and(|b| today < b)
+}
+
+/// History of DPDP Rule 10 verifiable guardian consent records for one student.
+pub async fn list_consents(
+    tx: &mut TenantTx,
+    actor: Actor,
+    student_id: Uuid,
+) -> Result<Vec<ParentalConsent>> {
+    actor.require(Capability::ManageStudents)?;
+    let _ = get(tx, student_id).await?;
+    let rows = sqlx::query_as::<_, ParentalConsent>(
+        "SELECT id, student_id, guardian_contact_id, method, status, proof_note, recorded_by, created_at
+           FROM parental_consents
+          WHERE student_id = $1
+          ORDER BY created_at DESC, id DESC",
+    )
+    .bind(student_id)
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
+/// Record verifiable parental consent (DPDP Rules 2025, Rule 10) for a student.
+pub async fn record_consent(
+    tx: &mut TenantTx,
+    actor: Actor,
+    student_id: Uuid,
+    req: ConsentRequest,
+) -> Result<StudentDetail> {
+    actor.require(Capability::ManageStudents)?;
+    if !matches!(
+        req.method.as_str(),
+        "whatsapp_otp" | "signed_form" | "verified_guardian"
+    ) {
+        return Err(Error::Invalid(
+            "Choose whatsapp_otp, signed_form, or verified_guardian.".into(),
+        ));
+    }
+    if !matches!(req.status.as_str(), "pending" | "verified" | "withdrawn") {
+        return Err(Error::Invalid(
+            "Choose pending, verified, or withdrawn.".into(),
+        ));
+    }
+    let proof_note = validate::optional(req.proof_note, 200, "Proof note")?;
+
+    let student = sqlx::query_as::<_, Student>(sqlx::AssertSqlSafe(format!(
+        "SELECT {STUDENT_COLUMNS} FROM students WHERE id = $1 FOR UPDATE"
+    )))
+    .bind(student_id)
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or(Error::NotFound)?;
+    if student.erased_at.is_some() {
+        return Err(Error::Invalid(
+            "This person's record was erased and cannot record consent.".into(),
+        ));
+    }
+
+    if let Some(cid) = req.guardian_contact_id {
+        let linked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM student_contacts WHERE student_id = $1 AND contact_id = $2)",
+        )
+        .bind(student_id)
+        .bind(cid)
+        .fetch_one(tx.conn())
+        .await?;
+        if !linked {
+            return Err(Error::Invalid(
+                "Choose a parent or guardian linked to this student.".into(),
+            ));
+        }
+    }
+
+    let consent_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO parental_consents
+            (org_id, student_id, guardian_contact_id, method, status, proof_note, recorded_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id",
+    )
+    .bind(tx.org_id())
+    .bind(student_id)
+    .bind(req.guardian_contact_id)
+    .bind(&req.method)
+    .bind(&req.status)
+    .bind(&proof_note)
+    .bind(actor.staff_id)
+    .fetch_one(tx.conn())
+    .await?;
+
+    sqlx::query(
+        "UPDATE students
+            SET parental_consent_status = $2,
+                parental_consent_at = CASE WHEN $2 = 'verified' THEN now() ELSE parental_consent_at END,
+                parental_consent_contact_id = coalesce($3, parental_consent_contact_id),
+                version = version + 1,
+                updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(student_id)
+    .bind(&req.status)
+    .bind(req.guardian_contact_id)
+    .execute(tx.conn())
+    .await?;
+
+    audit::record(
+        tx,
+        NewAuditEntry {
+            actor_staff_id: Some(actor.staff_id),
+            action: "student.consent_updated".into(),
+            entity: "student".into(),
+            entity_id: Some(student_id),
+            detail: json!({
+                "consent_id": consent_id,
+                "method": req.method,
+                "status": req.status,
+            }),
+        },
+    )
+    .await?;
+
+    get(tx, student_id).await
+}
+
+/// Owner-only audited erasure job: anonymizes personal data while keeping
+/// append-only receipt/ledger numbers and shared sibling contacts intact.
+pub async fn erase_person(
+    tx: &mut TenantTx,
+    actor: Actor,
+    student_id: Uuid,
+    reason: &str,
+) -> Result<ErasureJob> {
+    actor.require(Capability::ManageBilling)?;
+    let reason = validate::required(reason, 200, "Reason")?;
+    let today = tx.studio_today().await?;
+
+    let student = sqlx::query_as::<_, Student>(sqlx::AssertSqlSafe(format!(
+        "SELECT {STUDENT_COLUMNS} FROM students WHERE id = $1 FOR UPDATE"
+    )))
+    .bind(student_id)
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or(Error::NotFound)?;
+
+    if student.erased_at.is_some() {
+        return Err(Error::Conflict(
+            "This person's personal data was already erased.".into(),
+        ));
+    }
+
+    let linked_contacts: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT c.id, c.phone
+           FROM student_contacts sc
+           JOIN contacts c ON c.org_id = sc.org_id AND c.id = sc.contact_id
+          WHERE sc.student_id = $1
+          ORDER BY c.id FOR UPDATE OF c",
+    )
+    .bind(student_id)
+    .fetch_all(tx.conn())
+    .await?;
+
+    sqlx::query(
+        "UPDATE enrollments SET ended_on = greatest($2, starts_on)
+          WHERE student_id = $1 AND ended_on IS NULL",
+    )
+    .bind(student_id)
+    .bind(today)
+    .execute(tx.conn())
+    .await?;
+
+    sqlx::query("DELETE FROM session_bookings WHERE student_id = $1")
+        .bind(student_id)
+        .execute(tx.conn())
+        .await?;
+    sqlx::query("DELETE FROM student_breaks WHERE student_id = $1")
+        .bind(student_id)
+        .execute(tx.conn())
+        .await?;
+
+    sqlx::query("UPDATE parental_consents SET guardian_contact_id = NULL WHERE student_id = $1")
+        .bind(student_id)
+        .execute(tx.conn())
+        .await?;
+
+    let anon_name = format!("Erased person #{}", &student_id.simple().to_string()[..8]);
+    sqlx::query(
+        "UPDATE students
+            SET name = $2,
+                date_of_birth = NULL,
+                notes = NULL,
+                status = 'left',
+                parental_consent_contact_id = NULL,
+                parental_consent_at = NULL,
+                parental_consent_status = 'withdrawn',
+                erased_at = now(),
+                left_on = coalesce(left_on, $3),
+                version = version + 1,
+                updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(student_id)
+    .bind(&anon_name)
+    .bind(today)
+    .execute(tx.conn())
+    .await?;
+
+    sqlx::query("DELETE FROM student_contacts WHERE student_id = $1")
+        .bind(student_id)
+        .execute(tx.conn())
+        .await?;
+
+    let mut contacts_removed: i32 = 0;
+    for (contact_id, phone) in linked_contacts {
+        let other_students: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM student_contacts WHERE contact_id = $1")
+                .bind(contact_id)
+                .fetch_one(tx.conn())
+                .await?;
+        let other_guardian_refs: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM parental_consents WHERE guardian_contact_id = $1)",
+        )
+        .bind(contact_id)
+        .fetch_one(tx.conn())
+        .await?;
+        if other_students == 0 && !other_guardian_refs {
+            sqlx::query(
+                "UPDATE fee_reminder_logs
+                    SET message_id = NULL
+                  WHERE message_id IN (
+                        SELECT m.id FROM messages m
+                        JOIN conversations c ON c.org_id = m.org_id AND c.id = m.conversation_id
+                        WHERE c.phone = $1)",
+            )
+            .bind(&phone)
+            .execute(tx.conn())
+            .await?;
+            sqlx::query(
+                "UPDATE wallet_entries
+                    SET message_id = NULL
+                  WHERE message_id IN (
+                        SELECT m.id FROM messages m
+                        JOIN conversations c ON c.org_id = m.org_id AND c.id = m.conversation_id
+                        WHERE c.phone = $1)",
+            )
+            .bind(&phone)
+            .execute(tx.conn())
+            .await?;
+            sqlx::query("DELETE FROM conversations WHERE phone = $1")
+                .bind(&phone)
+                .execute(tx.conn())
+                .await?;
+            sqlx::query("DELETE FROM contacts WHERE id = $1")
+                .bind(contact_id)
+                .execute(tx.conn())
+                .await?;
+            contacts_removed += 1;
+        }
+    }
+
+    let job = sqlx::query_as::<_, ErasureJob>(
+        "INSERT INTO erasure_jobs (org_id, student_id, requested_by, reason, contacts_removed)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, student_id, requested_by, reason, status, contacts_removed, executed_at",
+    )
+    .bind(tx.org_id())
+    .bind(student_id)
+    .bind(actor.staff_id)
+    .bind(&reason)
+    .bind(contacts_removed)
+    .fetch_one(tx.conn())
+    .await?;
+
+    audit::record(
+        tx,
+        NewAuditEntry {
+            actor_staff_id: Some(actor.staff_id),
+            action: "student.erased".into(),
+            entity: "erasure_job".into(),
+            entity_id: Some(job.id),
+            detail: json!({
+                "student_id": student_id,
+                "reason": reason,
+                "contacts_removed": contacts_removed,
+            }),
+        },
+    )
+    .await?;
+
+    Ok(job)
+}
+
+/// Owner-only list of completed person erasure jobs.
+pub async fn list_erasure_jobs(tx: &mut TenantTx, actor: Actor) -> Result<Vec<ErasureJob>> {
+    actor.require(Capability::ManageBilling)?;
+    let rows = sqlx::query_as::<_, ErasureJob>(
+        "SELECT id, student_id, requested_by, reason, status, contacts_removed, executed_at
+           FROM erasure_jobs
+          ORDER BY executed_at DESC, id DESC
+          LIMIT 100",
+    )
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
+async fn ensure_progress_access(
+    tx: &mut TenantTx,
+    actor: Actor,
+    student_id: Uuid,
+    batch_id: Option<Uuid>,
+) -> Result<()> {
+    actor.require(Capability::ViewStudio)?;
+    if actor.role.can(Capability::ManageStudents) {
+        return Ok(());
+    }
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM enrollments e
+             JOIN batches b ON b.org_id = e.org_id AND b.id = e.batch_id
+             WHERE e.student_id = $1
+               AND ($2::uuid IS NULL OR e.batch_id = $2)
+               AND b.instructor_id = $3
+         ) OR EXISTS(
+             SELECT 1 FROM attendance a
+             JOIN sessions s ON s.org_id = a.org_id AND s.id = a.session_id
+             WHERE a.student_id = $1
+               AND ($2::uuid IS NULL OR s.batch_id = $2)
+               AND s.instructor_id = $3
+         )",
+    )
+    .bind(student_id)
+    .bind(batch_id)
+    .bind(actor.staff_id)
+    .fetch_one(tx.conn())
+    .await?;
+    if !allowed {
+        return Err(Error::Forbidden);
+    }
+    Ok(())
+}
+
+/// Skill milestones recorded for one student.
+pub async fn list_progress(
+    tx: &mut TenantTx,
+    actor: Actor,
+    student_id: Uuid,
+) -> Result<Vec<StudentProgress>> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM students WHERE id = $1)")
+        .bind(student_id)
+        .fetch_one(tx.conn())
+        .await?;
+    if !exists {
+        return Err(Error::NotFound);
+    }
+    ensure_progress_access(tx, actor, student_id, None).await?;
+    let rows = sqlx::query_as::<_, StudentProgress>(
+        "SELECT p.id, p.student_id, p.batch_id, b.name AS batch_name, p.recorded_by,
+                st.name AS recorded_by_name, p.skill, p.level, p.notes, p.recorded_on, p.created_at
+           FROM student_progress p
+           JOIN staff st ON st.org_id = p.org_id AND st.id = p.recorded_by
+           LEFT JOIN batches b ON b.org_id = p.org_id AND b.id = p.batch_id
+          WHERE p.student_id = $1
+          ORDER BY p.recorded_on DESC, p.created_at DESC, p.id DESC",
+    )
+    .bind(student_id)
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
+/// Record a new skill milestone / evaluation for a student.
+pub async fn add_progress(
+    tx: &mut TenantTx,
+    actor: Actor,
+    student_id: Uuid,
+    req: NewProgress,
+) -> Result<StudentProgress> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM students WHERE id = $1 AND erased_at IS NULL)",
+    )
+    .bind(student_id)
+    .fetch_one(tx.conn())
+    .await?;
+    if !exists {
+        return Err(Error::NotFound);
+    }
+    ensure_progress_access(tx, actor, student_id, req.batch_id).await?;
+
+    let skill = validate::required(&req.skill, 120, "Skill")?;
+    if !matches!(
+        req.level.as_str(),
+        "emerging" | "developing" | "proficient" | "performance_ready"
+    ) {
+        return Err(Error::Invalid(
+            "Choose emerging, developing, proficient, or performance_ready.".into(),
+        ));
+    }
+    let notes = validate::optional(req.notes, 500, "Notes")?;
+    let today = tx.studio_today().await?;
+    let recorded_on = req.recorded_on.unwrap_or(today);
+    if recorded_on > today || recorded_on.year() < 2000 {
+        return Err(Error::Invalid("Progress date isn't possible.".into()));
+    }
+    if let Some(bid) = req.batch_id {
+        let batch_ok: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM batches WHERE id = $1)")
+                .bind(bid)
+                .fetch_one(tx.conn())
+                .await?;
+        if !batch_ok {
+            return Err(Error::NotFound);
+        }
+    }
+
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO student_progress
+            (org_id, student_id, batch_id, recorded_by, skill, level, notes, recorded_on)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         RETURNING id",
+    )
+    .bind(tx.org_id())
+    .bind(student_id)
+    .bind(req.batch_id)
+    .bind(actor.staff_id)
+    .bind(&skill)
+    .bind(&req.level)
+    .bind(&notes)
+    .bind(recorded_on)
+    .fetch_one(tx.conn())
+    .await?;
+
+    audit::record(
+        tx,
+        NewAuditEntry {
+            actor_staff_id: Some(actor.staff_id),
+            action: "student.progress_recorded".into(),
+            entity: "student_progress".into(),
+            entity_id: Some(id),
+            detail: json!({
+                "student_id": student_id,
+                "skill": skill,
+                "level": req.level,
+            }),
+        },
+    )
+    .await?;
+
+    let row = sqlx::query_as::<_, StudentProgress>(
+        "SELECT p.id, p.student_id, p.batch_id, b.name AS batch_name, p.recorded_by,
+                st.name AS recorded_by_name, p.skill, p.level, p.notes, p.recorded_on, p.created_at
+           FROM student_progress p
+           JOIN staff st ON st.org_id = p.org_id AND st.id = p.recorded_by
+           LEFT JOIN batches b ON b.org_id = p.org_id AND b.id = p.batch_id
+          WHERE p.id = $1",
+    )
+    .bind(id)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(row)
 }
 
 fn clean_name(name: &str) -> Result<String> {
@@ -601,7 +1409,7 @@ fn clean_contacts(contacts: Vec<NewContact>) -> Result<Vec<NewContact>> {
 }
 
 /// Escape `\`, `%` and `_` so they match literally in a LIKE pattern.
-fn escape_like(s: &str) -> String {
+pub(crate) fn escape_like(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         if matches!(ch, '\\' | '%' | '_') {

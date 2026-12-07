@@ -9,7 +9,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use ncrm_core::access::Capability;
-use ncrm_core::credits::{self, Credits, GiveCredits, SellPack, TakeBack};
+use ncrm_core::credits::{self, Credits, GiveCredits, IssueMakeup, SellPack, TakeBack};
 use ncrm_core::db::TenantTx;
 use ncrm_core::enrollments::{self, NewEnrollment, StudentEnrollment};
 
@@ -119,4 +119,19 @@ pub async fn take_back(
     let c = credits::take_back(&mut tx, who.actor(), id, body).await?;
     tx.commit().await?;
     Ok(Json(c))
+}
+
+/// `POST /students/{id}/credits/makeup`
+pub async fn issue_makeup(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+    Body(body): Body<IssueMakeup>,
+) -> Result<(StatusCode, Json<Credits>), ApiError> {
+    who.require(Capability::ManageClasses)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let c = credits::issue_makeup(&mut tx, who.actor(), id, body).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(c)))
 }

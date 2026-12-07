@@ -13,19 +13,29 @@ export const ALLOWED_PREFIXES = [
   "attendance",
   "auth",
   "batches",
+  "billing",
+  "bookings",
   "branches",
+  "breaks",
   "charges",
+  "contacts",
   "enrollments",
+  "events",
   "fees",
   "inbox",
+  "integrations",
+  "leads",
   "messaging",
+  "onboarding",
   "payments",
   "plans",
+  "public",
   "reports",
   "rooms",
   "sessions",
   "staff",
   "students",
+  "studio",
   "summary",
 ] as const;
 
@@ -43,7 +53,12 @@ export const FORWARDED_REQUEST_HEADERS = [
 ] as const;
 
 /** Response headers passed back to the browser. */
-export const RETURNED_RESPONSE_HEADERS = ["content-type", "cache-control", "retry-after"] as const;
+export const RETURNED_RESPONSE_HEADERS = [
+  "content-type",
+  "content-disposition",
+  "cache-control",
+  "retry-after",
+] as const;
 
 /** Largest request body forwarded, matching the API's own limit. */
 export const MAX_BODY_BYTES = 64 * 1024;
@@ -96,6 +111,9 @@ export function apiTarget(apiOrigin: string, segments: string[], search: string)
   if (segments.length === 0 || segments.length > 8) return null;
   if (!segments.every((s) => SEGMENT.test(s))) return null;
   if (!(ALLOWED_PREFIXES as readonly string[]).includes(segments[0])) return null;
+  if (segments[0] === "public" && !(segments.length === 3 && segments[1] === "leads")) {
+    return null;
+  }
   const base = new URL(apiOrigin);
   const target = new URL(`/${segments.join("/")}${search}`, base);
   if (target.origin !== base.origin) return null;

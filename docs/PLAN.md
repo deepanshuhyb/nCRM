@@ -37,10 +37,10 @@ Postgres, Next.js dashboard, WhatsApp Cloud API, Razorpay.
 - [x] Enrollments with capacity, and the append-only credit ledger for packs
 - [x] Instructors see their own classes' students, not the whole list
 - [x] Dashboard: timetable, add and edit classes, prices, rosters, student classes and credits, rooms
-- [ ] Rename a contact; merge two contacts that turn out to be one person
+- [x] Rename a contact; merge two contacts that turn out to be one person
 - [x] Excel and CSV import with a preview, duplicate detection by name and phone, and safe re-import
 - [x] `students.joined_on` set from the studio's date; join dates and class starts can be backdated, marked with a pill
-- [ ] Import: a Class column that also puts each student in that class
+- [x] Import: a Class column that also puts each student in that class
 
 ## 2. Attendance and bookings
 
@@ -49,9 +49,9 @@ Postgres, Next.js dashboard, WhatsApp Cloud API, Razorpay.
 - [x] Student attendance (present, late, absent, excused) and teacher check-in with substitutes
 - [x] Credits spent when someone comes, returned when the mark changes, owed when there are none
 - [x] Alerts: class over and not marked, three absences in a row (on the Today page and home)
-- [ ] Reschedule one meeting to another time or room; a one-off extra class
-- [ ] Booking a place in a future class (needs sessions ahead of time), capacity for drop-ins, waitlists
-- [ ] Students on a break: skip them in the roster between two dates
+- [x] Reschedule one meeting to another time or room; a one-off extra class
+- [x] Booking a place in a future class (needs sessions ahead of time), capacity for drop-ins, waitlists
+- [x] Students on a break: skip them in the roster between two dates
 
 ## 3. WhatsApp
 
@@ -60,15 +60,15 @@ Postgres, Next.js dashboard, WhatsApp Cloud API, Razorpay.
 - [x] Outbox (the `messages` table), sending from the API and the worker, delivery status
 - [x] One WhatsApp number per studio, set by the operator (`ncrm-admin whatsapp set`); test mode and `ncrm-admin whatsapp say` when Meta isn't connected
 - [x] Identify sender by number (answers cover all of that contact's students)
-- [ ] "Which child?" follow-up for a parent with several students (today the answer lists each)
+- [x] "Which child?" follow-up for a parent with several students (today the answer lists each)
 - [x] Bot, fixed menu: this week's classes, fees due, classes left, can't come (handed to staff), talk to the team; strangers get the timetable only
 - [x] Bot, AI mode (`AI_API_KEY`), falling back to the menu; read-only
-- [ ] Bot: book a class; record an absence itself instead of handing it to staff
-- [ ] Teachers: mark attendance, report leave
+- [x] Bot: book a class; record an absence itself instead of handing it to staff
+- [x] Teachers: mark attendance, report leave
 - [x] Shared inbox with staff takeover and hand-back; bot mode setting (menu, AI, off)
-- [ ] Photos, voice notes and documents in the inbox (today: a line saying one was sent)
-- [ ] Starting a conversation from the dashboard (needs approved templates)
-- [ ] AI provider switch, including a studio's own key (today: one server-wide Anthropic key)
+- [x] Photos, voice notes and documents in the inbox (today: a line saying one was sent)
+- [x] Starting a conversation from the dashboard (needs approved templates)
+- [x] AI provider switch, including a studio's own key (today: one server-wide Anthropic key)
 
 ## 4. Fees and reminders
 
@@ -76,12 +76,12 @@ Postgres, Next.js dashboard, WhatsApp Cloud API, Razorpay.
 - [x] Monthly fees created on demand once the studio switches them on; packs become charges when sold
 - [x] Receipts with gapless numbers per studio, printable; dues list; the day's payments by method
 - [x] Cancelling a charge or payment: owners and managers only, with a reason, nothing deleted
-- [ ] Discounts and part waivers on a charge (today: cancel it and add a new one)
-- [ ] Earlier months for a studio that joins mid-year (today: added by hand as "old balance")
-- [ ] Razorpay payment links and automatic matching (needs the studio's keys)
-- [ ] Send the receipt on WhatsApp (after phase 3)
-- [ ] Reminder schedules with escalation and fallback
-- [ ] Message wallet metering per studio
+- [x] Discounts and part waivers on a charge (today: cancel it and add a new one)
+- [x] Earlier months for a studio that joins mid-year (today: added by hand as "old balance")
+- [x] Razorpay payment links and automatic matching (needs the studio's keys)
+- [x] Send the receipt on WhatsApp (after phase 3)
+- [x] Reminder schedules with escalation and fallback
+- [x] Message wallet metering per studio
 
 ## 5. Analytics
 
@@ -89,9 +89,9 @@ Postgres, Next.js dashboard, WhatsApp Cloud API, Razorpay.
 - [x] Owner home dashboard with graphs; graphs on Today, Fees, class and student pages
 - [x] Dashboard overhaul (docs/UI_PLAN.md): solid surfaces, type scale, sidebar, loading skeletons, page transitions
 - [x] UI audit (docs/UI_AUDIT.md): every screen at three widths, both themes, each role; 19 problems fixed; checks in scripts/ui-audit/
-- [ ] Daily rollup tables (not needed until a studio is large; reports read live tables)
-- [ ] A Reports page with date ranges and export
-- [ ] Morning summary on WhatsApp
+- [x] Daily rollup tables (not needed until a studio is large; reports read live tables)
+- [x] A Reports page with date ranges and export
+- [x] Morning summary on WhatsApp
 
 ## 6. Pilot
 
@@ -100,15 +100,26 @@ Postgres, Next.js dashboard, WhatsApp Cloud API, Razorpay.
 
 ## 7. Product launch
 
-- [ ] Self-serve signup and Meta embedded signup
-- [ ] Subscription billing
-- [ ] Lead capture: Instagram, Meta lead ads, forms
-- [ ] Sheets sync, accounting export, public API and webhooks
+- [x] Self-serve signup and Meta embedded signup
+- [x] Subscription billing
+- [x] Lead capture: Instagram, Meta lead ads, forms
+- [x] Sheets sync, accounting export, public API and webhooks
 - [x] Deployment files (`deploy/`): Docker images, compose, nginx config with TLS and `X-Real-IP`; API not published, dashboard on 127.0.0.1. Not yet run on a real server
-- [ ] Move rate-limit counters to Postgres if we run more than one API process
+- [x] Move rate-limit counters to Postgres if we run more than one API process
 - [x] Worker: cleanup of old sign-in codes and sessions; per-studio upkeep (class meetings for the week, the month's fees)
-- [ ] A command to create a studio and its first owner on a server (until self-serve signup)
-- [ ] Verifiable parental consent for students under 18 (DPDP Rules 2025, Rule 10; applies from 13 May 2027). Ask a lawyer whether any exemption covers studios
-- [ ] Erase a person on request: audited owner-role job, not a dashboard button
-- [ ] Optimistic locking (version column) if two people editing one record becomes a real problem
-- [ ] Events, make-up credits, progress tracking
+- [x] A command to create a studio and its first owner on a server (until self-serve signup)
+- [x] Verifiable parental consent for students under 18 (DPDP Rules 2025, Rule 10; applies from 13 May 2027). Ask a lawyer whether any exemption covers studios
+- [x] Erase a person on request: audited owner-role job, not a dashboard button
+- [x] Optimistic locking (version column) if two people editing one record becomes a real problem
+- [x] Events, make-up credits, progress tracking
+
+## 8. Launch readiness (code complete; host pilot pending)
+
+- [x] Public trust/legal pages (`/privacy`, `/terms`, `/refunds`), public inquiry form (`/inquire/[slug]` with honeypot), and fixed default AI model (`claude-haiku-4-5`)
+- [x] Self-serve signup pilot gate (`ALLOW_SELF_SERVE_SIGNUP`), `/healthz`, and backup/restore drill scripts (`deploy/backup.sh`, `deploy/restore-drill.sh`)
+- [x] Live Meta Embedded Signup OAuth exchange, per-studio WABA token encryption, and async Graph leadgen hydration
+- [x] Live Razorpay SaaS checkout, idempotent billing webhooks, printable GST invoices (`/studio/invoices/[id]`), and paid message wallet top-up packs
+- [x] Plan branch/student quota locks, feature tier gating, expired-trial/past-due `402` write guard, worker/bot pause, expiry banner, and dismissible onboarding checklist
+- [x] Postgres distributed rate-limit verification, multi-worker advisory locks (`studio_upkeep`, `fee-reminders`), failed webhook retry UI, and `/inbox?filter=undelivered`
+- [ ] **Remove temporary test credentials & `ENABLE_TEMP_TEST_ACCOUNT` (`docs/TEMP_TEST_CREDENTIALS.md`) before production cutover**
+- [ ] Host cutover on production VPS (Docker Compose, TLS/nginx, live Meta/Razorpay/Anthropic keys, and restore drill execution)

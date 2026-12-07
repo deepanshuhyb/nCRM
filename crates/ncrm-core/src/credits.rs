@@ -37,6 +37,7 @@ pub struct CreditLot {
     pub expires_on: Option<Date>,
     #[sqlx(skip)]
     pub expired: bool,
+    pub is_makeup: bool,
     pub note: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -82,6 +83,15 @@ pub struct TakeBack {
     pub note: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct IssueMakeup {
+    pub attendance_id: Uuid,
+    #[serde(default)]
+    pub expires_on: Option<Date>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// A student's credits. `NotFound` when the student isn't in this studio.
 pub async fn summary(tx: &mut TenantTx, student_id: Uuid) -> Result<Credits> {
     // Confirms the student exists here (RLS hides other studios' students).
@@ -95,7 +105,7 @@ pub async fn summary(tx: &mut TenantTx, student_id: Uuid) -> Result<Credits> {
                 (l.classes + coalesce((SELECT sum(m.change) FROM credit_moves m
                                         WHERE m.org_id = l.org_id AND m.lot_id = l.id), 0))::int4
                   AS remaining,
-                l.price_paise, l.expires_on, l.note, l.created_at
+                l.price_paise, l.expires_on, l.is_makeup, l.note, l.created_at
            FROM credit_lots l
            LEFT JOIN plans p ON p.org_id = l.org_id AND p.id = l.plan_id
           WHERE l.student_id = $1
@@ -274,6 +284,82 @@ pub async fn give(
     )
     .await?;
     // New credits first pay for classes already attended without one.
+    crate::attendance::settle_owed(tx, actor, student_id).await?;
+    summary(tx, student_id).await
+}
+
+/// Issue one make-up credit tied idempotently to an excused absence.
+pub async fn issue_makeup(
+    tx: &mut TenantTx,
+    actor: Actor,
+    student_id: Uuid,
+    req: IssueMakeup,
+) -> Result<Credits> {
+    actor.require(Capability::ManageClasses)?;
+    usable_student(tx, student_id).await?;
+    let today = tx.studio_today().await?;
+    let expires_on = req.expires_on.unwrap_or(today + Duration::days(30));
+    if expires_on < today {
+        return Err(Error::Invalid("The expiry date has already passed.".into()));
+    }
+    let att: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT student_id, status::text FROM attendance WHERE id = $1")
+            .bind(req.attendance_id)
+            .fetch_optional(tx.conn())
+            .await?;
+    let Some((att_student, status)) = att else {
+        return Err(Error::NotFound);
+    };
+    if att_student != student_id {
+        return Err(Error::Invalid(
+            "That attendance record is for another student.".into(),
+        ));
+    }
+    if status != "excused" {
+        return Err(Error::Invalid(
+            "Make-up credits can only be issued for an excused absence.".into(),
+        ));
+    }
+    let already: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM credit_lots WHERE source_attendance_id = $1)",
+    )
+    .bind(req.attendance_id)
+    .fetch_one(tx.conn())
+    .await?;
+    if already {
+        return Err(Error::Conflict(
+            "A make-up credit was already issued for this absence.".into(),
+        ));
+    }
+    let note = match validate::optional(req.reason, 200, "Reason")? {
+        Some(r) => r,
+        None => "Make-up class for excused absence".into(),
+    };
+    let lot_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO credit_lots
+            (org_id, student_id, classes, expires_on, note, created_by, source_attendance_id, is_makeup)
+         VALUES ($1, $2, 1, $3, $4, $5, $6, true)
+         RETURNING id",
+    )
+    .bind(tx.org_id())
+    .bind(student_id)
+    .bind(expires_on)
+    .bind(&note)
+    .bind(actor.staff_id)
+    .bind(req.attendance_id)
+    .fetch_one(tx.conn())
+    .await?;
+    audit::record(
+        tx,
+        NewAuditEntry {
+            actor_staff_id: Some(actor.staff_id),
+            action: "credits.makeup_issued".into(),
+            entity: "student".into(),
+            entity_id: Some(student_id),
+            detail: json!({ "lot_id": lot_id, "attendance_id": req.attendance_id }),
+        },
+    )
+    .await?;
     crate::attendance::settle_owed(tx, actor, student_id).await?;
     summary(tx, student_id).await
 }

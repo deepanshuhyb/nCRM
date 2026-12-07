@@ -1,12 +1,10 @@
 import { NextResponse, type NextRequest } from "next/server";
 
 import { buildCsp, newNonce } from "@/lib/csp";
+import { isPublicPath } from "@/lib/public-routes";
 
 /** Session cookie names: `__Host-` in production (HTTPS), plain in local dev. */
 export const SESSION_COOKIES = ["__Host-ncrm_session", "ncrm_session"] as const;
-
-/** Pages anyone may open without signing in. */
-const PUBLIC_PAGES = ["/sign-in"];
 
 /**
  * Runs before every page:
@@ -19,7 +17,7 @@ const PUBLIC_PAGES = ["/sign-in"];
 export function proxy(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
   const hasSession = SESSION_COOKIES.some((name) => request.cookies.has(name));
-  const isPublic = PUBLIC_PAGES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
+  const isPublic = isPublicPath(pathname);
 
   if (!hasSession && !isPublic) {
     const url = request.nextUrl.clone();

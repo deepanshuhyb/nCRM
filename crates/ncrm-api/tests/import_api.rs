@@ -158,3 +158,162 @@ async fn the_wrong_kind_of_upload_is_refused(pool: PgPool) {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn import_with_class_column_enrolls_students_and_guards_capacity(pool: PgPool) {
+    let alpha = studio(&pool, "alpha").await;
+    let owner_phone = "+919800000001";
+    hire(&pool, &alpha, owner_phone, StaffRole::Owner).await;
+    hire(&pool, &alpha, DESK, StaffRole::FrontDesk).await;
+    let app = TestApp::new(pool.clone());
+    let (_, owner) = app.sign_in(owner_phone).await;
+    let (_, desk) = app.sign_in(DESK).await;
+
+    let b1 = app
+        .call(
+            Method::POST,
+            "/branches",
+            Some(serde_json::json!({ "name": "Hauz Khas" })),
+            Some(&owner),
+        )
+        .await;
+    let b1_id = b1.json["id"].as_str().unwrap().to_string();
+    app.call(
+        Method::POST,
+        "/billing/subscribe",
+        Some(serde_json::json!({ "plan_code": "growth" })),
+        Some(&owner),
+    )
+    .await;
+    let b2 = app
+        .call(
+            Method::POST,
+            "/branches",
+            Some(serde_json::json!({ "name": "Noida 18" })),
+            Some(&owner),
+        )
+        .await;
+    let b2_id = b2.json["id"].as_str().unwrap().to_string();
+
+    // Class with capacity 1 in Hauz Khas, plus same-named class in Noida 18, plus archived class.
+    let c1 = app
+        .call(
+            Method::POST,
+            "/batches",
+            Some(serde_json::json!({
+                "name": "Hip-hop Beginners",
+                "branch_id": b1_id,
+                "capacity": 1,
+                "slots": [{ "weekday": 1, "starts_at": "18:00", "ends_at": "19:00" }]
+            })),
+            Some(&owner),
+        )
+        .await;
+    let c1_id = c1.json["id"].as_str().unwrap().to_string();
+
+    let c2 = app
+        .call(
+            Method::POST,
+            "/batches",
+            Some(serde_json::json!({
+                "name": "Hip-hop Beginners",
+                "branch_id": b2_id,
+                "capacity": 10,
+                "slots": [{ "weekday": 2, "starts_at": "18:00", "ends_at": "19:00" }]
+            })),
+            Some(&owner),
+        )
+        .await;
+    assert_eq!(c2.status, StatusCode::CREATED);
+
+    let arch = app
+        .call(
+            Method::POST,
+            "/batches",
+            Some(serde_json::json!({
+                "name": "Old Ballet",
+                "branch_id": b1_id,
+                "slots": [{ "weekday": 3, "starts_at": "17:00", "ends_at": "18:00" }]
+            })),
+            Some(&owner),
+        )
+        .await;
+    let arch_id = arch.json["id"].as_str().unwrap().to_string();
+    app.call(
+        Method::PUT,
+        &format!("/batches/{arch_id}"),
+        Some(serde_json::json!({
+            "name": "Old Ballet",
+            "branch_id": b1_id,
+            "active": false,
+            "starts_on": "2025-01-01",
+            "slots": [{ "weekday": 3, "starts_at": "17:00", "ends_at": "18:00" }]
+        })),
+        Some(&owner),
+    )
+    .await;
+
+    let plan = app
+        .call(
+            Method::POST,
+            "/plans",
+            Some(serde_json::json!({ "name": "Monthly Basic", "kind": "monthly", "price_paise": 250000 })),
+            Some(&owner),
+        )
+        .await;
+    assert_eq!(plan.status, StatusCode::CREATED);
+
+    let csv = concat!(
+        "Name,Phone,Branch,Class,Plan\n",
+        "Aarav Sharma,9876543210,Hauz Khas,Hip-hop Beginners,Monthly Basic\n",
+        "Bela Gupta,9876543211,Hauz Khas,Hip-hop Beginners,Monthly Basic\n", // 2nd student exceeds cap 1!
+        "Chirag Jain,9876543212,,Hip-hop Beginners,\n", // ambiguous across branches when no branch!
+        "Diya Nair,9876543213,Hauz Khas,Old Ballet,\n", // archived class
+        "Esha Reddy,9876543214,Hauz Khas,No Such Class,\n", // missing class
+        "Farhan Ali,9876543215,Hauz Khas,,\n",          // no class -> still ready without class
+    )
+    .as_bytes()
+    .to_vec();
+
+    let preview = app
+        .call_raw(
+            "/students/import/preview",
+            csv.clone(),
+            "text/csv",
+            Some(&desk),
+        )
+        .await;
+    assert_eq!(preview.status, StatusCode::OK, "{:?}", preview.json);
+    assert_eq!(preview.json["ready"], 2, "{:?}", preview.json);
+    assert_eq!(preview.json["cannot_import"], 4, "{:?}", preview.json);
+    assert_eq!(preview.json["rows"][0]["class_name"], "Hip-hop Beginners");
+    assert_eq!(preview.json["rows"][0]["plan_name"], "Monthly Basic");
+    assert_eq!(preview.json["rows"][1]["outcome"], "cannot_import");
+    assert_eq!(preview.json["rows"][2]["outcome"], "cannot_import");
+    assert_eq!(preview.json["rows"][3]["outcome"], "cannot_import");
+    assert_eq!(preview.json["rows"][4]["outcome"], "cannot_import");
+    assert_eq!(preview.json["rows"][5]["outcome"], "ready");
+
+    let commit = app
+        .call_raw("/students/import", csv.clone(), "text/csv", Some(&desk))
+        .await;
+    assert_eq!(commit.status, StatusCode::CREATED, "{:?}", commit.json);
+    assert_eq!(commit.json["added"], 2);
+    assert_eq!(commit.json["skipped"], 4);
+
+    // Aarav is enrolled in c1 on Monthly Basic.
+    let batch = app
+        .call(Method::GET, &format!("/batches/{c1_id}"), None, Some(&desk))
+        .await;
+    let roster = batch.json["roster"].as_array().unwrap();
+    assert_eq!(roster.len(), 1);
+    assert_eq!(roster[0]["student_name"], "Aarav Sharma");
+    assert_eq!(roster[0]["plan_name"], "Monthly Basic");
+
+    // Re-importing the exact same CSV is safe and doesn't double-enroll.
+    let again = app
+        .call_raw("/students/import", csv, "text/csv", Some(&desk))
+        .await;
+    assert_eq!(again.status, StatusCode::CREATED);
+    assert_eq!(again.json["added"], 0);
+}

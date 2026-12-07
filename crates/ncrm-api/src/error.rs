@@ -28,6 +28,7 @@ pub enum ApiError {
     RateLimited,
     /// A state-changing request from a page that isn't our dashboard.
     BadOrigin,
+    PaymentRequired(String),
     /// The request body is over the size limit.
     TooLarge,
     /// Something broke on our side. The detail is logged, never sent.
@@ -79,6 +80,11 @@ impl ApiError {
                 "bad_origin",
                 "This request came from a page that isn't the ncrm dashboard.".into(),
             ),
+            ApiError::PaymentRequired(what) => (
+                StatusCode::PAYMENT_REQUIRED,
+                "payment_required",
+                what.clone(),
+            ),
             ApiError::TooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "too_large",
@@ -113,6 +119,7 @@ impl From<ncrm_core::Error> for ApiError {
         match err {
             E::NotFound => ApiError::NotFound,
             E::Forbidden => ApiError::NotAllowed,
+            E::PaymentRequired(what) => ApiError::PaymentRequired(what),
             E::Conflict(what) => ApiError::Conflict(what),
             E::Invalid(what) => ApiError::Invalid(what),
             E::InvalidCode => ApiError::InvalidCode,

@@ -1,15 +1,27 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 
+import { DateJump } from "@/components/date-jump";
 import { NotAllowed } from "@/components/not-allowed";
 import { Bars, Meter, Ranked } from "@/components/graphs";
 import { TravelLink, Travels } from "@/components/travel";
-import { Page, PageHeader } from "@/components/ui";
-import { getFeesReport, getFeesSummary, getMe, getSummary, listBranches, listDues, listPayments } from "@/lib/api-server";
+import { Page, PageHeader, SectionHeader } from "@/components/ui";
+import {
+  getFeeReminders,
+  getFeesReport,
+  getFeesSummary,
+  getMe,
+  getRazorpaySettings,
+  getSummary,
+  listBranches,
+  listDues,
+  listPayments,
+} from "@/lib/api-server";
 import { addDays, formatDay, formatDayShort, formatPercent, formatRupees } from "@/lib/format";
 import { PAYMENT_METHOD_LABEL } from "@/lib/types";
 
 import { MonthlyFeesSetup } from "./fee-settings";
+import { BackfillMonthsCard, FeeRemindersCard, RazorpaySettingsCard } from "./phase4-panels";
 
 export const metadata: Metadata = { title: "Fees" };
 
@@ -30,23 +42,42 @@ export default async function FeesPage({ searchParams }: PageProps<"/fees">) {
   if (!can.has("manage_fees")) return <NotAllowed what="fees" />;
 
   const params = await searchParams;
-  const [fees, home, branches, report] = await Promise.all([getFeesSummary(), getSummary(), listBranches(), getFeesReport()]);
+  const [fees, home, branches, report, reminders, razorpay] = await Promise.all([
+    getFeesSummary(),
+    getSummary(),
+    listBranches(),
+    getFeesReport(),
+    getFeeReminders(),
+    getRazorpaySettings(),
+  ]);
   const today = home.today;
   const branch = branches.find((b) => b.id === params.branch);
+  const duesQ = typeof params.dues_q === "string" ? params.dues_q.trim().slice(0, 80) : "";
+  const overdueOnly = params.overdue_only === "1";
   const page = Math.max(1, Math.min(10_000, Number(params.page) || 1));
   const oldest = addDays(today, can.has("view_financials") ? -365 : -DESK_DAYS);
   const asked = typeof params.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(params.day) ? params.day : today;
   const day = asked > today || asked < oldest ? today : asked;
   const [dues, payments] = await Promise.all([
-    listDues({ branchId: branch?.id, limit: PAGE, offset: (page - 1) * PAGE }),
+    listDues({
+      branchId: branch?.id,
+      q: duesQ || undefined,
+      overdueOnly,
+      limit: PAGE,
+      offset: (page - 1) * PAGE,
+    }),
     listPayments(day),
   ]);
 
-  const href = (next: { branch?: string | null; page?: number; day?: string }) => {
+  const href = (next: { branch?: string | null; dues_q?: string; overdue_only?: boolean; page?: number; day?: string }) => {
     const sp = new URLSearchParams();
     const b = next.branch === undefined ? branch?.id : next.branch;
     if (b) sp.set("branch", b);
-    const pg = next.page ?? (next.branch === undefined ? page : 1);
+    const dq = next.dues_q !== undefined ? next.dues_q : duesQ;
+    if (dq) sp.set("dues_q", dq);
+    const oo = next.overdue_only !== undefined ? next.overdue_only : overdueOnly;
+    if (oo) sp.set("overdue_only", "1");
+    const pg = next.page ?? (next.branch === undefined && next.dues_q === undefined && next.overdue_only === undefined ? page : 1);
     if (pg > 1) sp.set("page", String(pg));
     const d = next.day ?? day;
     if (d !== today) sp.set("day", d);
@@ -141,29 +172,72 @@ export default async function FeesPage({ searchParams }: PageProps<"/fees">) {
         </section>
       </div>
 
-      {can.has("manage_classes") ? (
-        <MonthlyFeesSetup feesFrom={fees.fees_from} dueDay={fees.fee_due_day} today={today} />
-      ) : fees.fees_from === null ? (
-        <p className="panel m-0 p-5 font-semibold">Monthly fees aren&apos;t being created yet. An owner or manager switches them on here.</p>
+      {fees.fees_from === null ? (
+        can.has("manage_classes") ? (
+          <MonthlyFeesSetup feesFrom={fees.fees_from} dueDay={fees.fee_due_day} today={today} />
+        ) : (
+          <p className="panel m-0 p-5 font-semibold">Monthly fees aren&apos;t being created yet. An owner or manager switches them on here.</p>
+        )
       ) : null}
 
       <div className="grid grid-cols-1 items-start gap-[18px] lg:grid-cols-5">
         <section aria-labelledby="dues-title" className="panel flex min-w-0 flex-col gap-3 p-4 sm:p-6 lg:col-span-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 id="dues-title" className="h-section">
-              {dues.total === 0 ? "Nobody owes anything" : `${dues.total} ${dues.total === 1 ? "student owes" : "students owe"}`}
+              {dues.total === 0
+                ? overdueOnly
+                  ? "No overdue balances"
+                  : "Nobody owes anything"
+                : `${dues.total} ${dues.total === 1 ? "student owes" : "students owe"}`}
               {branch ? ` at ${branch.name}` : ""}
+              {duesQ ? ` matching "${duesQ}"` : ""}
             </h2>
-            {dues.total > 0 ? <p className="caption m-0 w-full">Most overdue first. Tap a student to take a payment.</p> : null}
+            <p className="caption m-0 w-full">Most overdue first. Tap a student to take a payment.</p>
+            <div className="flex w-full flex-wrap items-center gap-2">
+              <form action="/fees" method="get" role="search" className="flex min-w-[200px] flex-1 gap-2">
+                <label htmlFor="dues-search" className="sr-only">
+                  Search owing students
+                </label>
+                <input
+                  id="dues-search"
+                  name="dues_q"
+                  type="search"
+                  defaultValue={duesQ}
+                  placeholder="Student name or phone"
+                  className="field min-h-[40px]"
+                  maxLength={80}
+                  autoComplete="off"
+                />
+                {branch ? <input type="hidden" name="branch" value={branch.id} /> : null}
+                {overdueOnly ? <input type="hidden" name="overdue_only" value="1" /> : null}
+                {day !== today ? <input type="hidden" name="day" value={day} /> : null}
+                <button type="submit" className="btn btn-dark min-h-[40px]">
+                  Search
+                </button>
+                {duesQ ? (
+                  <Link href={href({ dues_q: "", page: 1 })} className="btn btn-ghost min-h-[40px]">
+                    Clear
+                  </Link>
+                ) : null}
+              </form>
+              <nav aria-label="Overdue filter" className="segmented">
+                <Link href={href({ overdue_only: false, page: 1 })} aria-current={!overdueOnly ? "page" : undefined}>
+                  All due
+                </Link>
+                <Link href={href({ overdue_only: true, page: 1 })} aria-current={overdueOnly ? "page" : undefined}>
+                  Overdue only
+                </Link>
+              </nav>
+            </div>
             {branches.length > 1 ? (
               <nav aria-label="Branch" className="segmented">
-                <Link href={href({ branch: null })} aria-current={!branch ? "page" : undefined}>
+                <Link href={href({ branch: null, page: 1 })} aria-current={!branch ? "page" : undefined}>
                   All
                 </Link>
                 {branches
                   .filter((b) => b.active)
                   .map((b) => (
-                    <Link key={b.id} href={href({ branch: b.id })} aria-current={branch?.id === b.id ? "page" : undefined}>
+                    <Link key={b.id} href={href({ branch: b.id, page: 1 })} aria-current={branch?.id === b.id ? "page" : undefined}>
                       {b.name}
                     </Link>
                   ))}
@@ -228,12 +302,25 @@ export default async function FeesPage({ searchParams }: PageProps<"/fees">) {
             <h2 id="payments-title" className="h-section">
               {day === today ? "Received today" : `Received on ${formatDay(day)}`}
             </h2>
-            <nav aria-label="Day" className="flex gap-2">
+            <nav aria-label="Day" className="flex flex-wrap items-center gap-2">
               {day > oldest ? (
                 <Link href={href({ day: addDays(day, -1) })} className="btn btn-quiet">
                   Day before
                 </Link>
               ) : null}
+              <DateJump
+                basePath="/fees"
+                paramName="day"
+                value={day}
+                min={oldest}
+                max={today}
+                defaultDate={today}
+                extraParams={{
+                  branch: branch?.id,
+                  page: page > 1 ? String(page) : undefined,
+                }}
+                label="Jump to payment date"
+              />
               {day < today ? (
                 <Link href={href({ day: addDays(day, 1) })} className="btn btn-quiet">
                   Day after
@@ -279,6 +366,16 @@ export default async function FeesPage({ searchParams }: PageProps<"/fees">) {
           )}
         </section>
       </div>
+
+      <section aria-labelledby="fee-setup-title" className="flex flex-col gap-3">
+        <SectionHeader id="fee-setup-title" title="Billing setup &amp; reminders" aside="Setup &amp; automation" />
+        {fees.fees_from !== null && can.has("manage_classes") ? (
+          <MonthlyFeesSetup feesFrom={fees.fees_from} dueDay={fees.fee_due_day} today={today} />
+        ) : null}
+        {can.has("manage_classes") ? <BackfillMonthsCard today={today} /> : null}
+        <FeeRemindersCard overview={reminders} canEdit={can.has("manage_classes")} />
+        <RazorpaySettingsCard settings={razorpay} canEdit={can.has("manage_billing")} />
+      </section>
     </Page>
   );
 }

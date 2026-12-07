@@ -1,23 +1,43 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 
 import { NotAllowed } from "@/components/not-allowed";
 import { TravelLink, Travels } from "@/components/travel";
-import { EmptyState, Page, PageHeader } from "@/components/ui";
-import { getMe, getMessagingSettings, getSummary, listInbox } from "@/lib/api-server";
+import { EmptyState, Page, PageHeader, SectionHeader } from "@/components/ui";
+import { getMe, getMessageWallet, getMessagingSettings, getSummary, listInbox, listTemplates } from "@/lib/api-server";
 import { formatPhone } from "@/lib/format";
 
 import { BotSettings } from "./bot-settings";
 import { KeepFresh } from "./keep-fresh";
+import { StartAndTemplates } from "./templates-and-start";
+import { MessageWalletCard } from "./wallet-card";
 import { whenShort, whoIs } from "./words";
 
 export const metadata: Metadata = { title: "Inbox" };
 
-export default async function InboxPage() {
+export default async function InboxPage({ searchParams }: PageProps<"/inbox">) {
   const me = await getMe();
   const studio = me.studio!;
   if (!studio.capabilities.includes("use_inbox")) return <NotAllowed what="the inbox" />;
-  const [inbox, settings, summary] = await Promise.all([listInbox(), getMessagingSettings(), getSummary()]);
+  const canManage = studio.capabilities.includes("manage_messaging");
+  const [params, inbox, settings, summary, templates, wallet] = await Promise.all([
+    searchParams,
+    listInbox(),
+    getMessagingSettings(),
+    getSummary(),
+    listTemplates(),
+    canManage ? getMessageWallet() : null,
+  ]);
+  const filter =
+    params.filter === "needs_you" || params.filter === "undelivered" ? params.filter : "all";
   const waiting = inbox.filter((c) => c.needs_staff).length;
+  const undelivered = inbox.filter((c) => c.failed_messages > 0).length;
+  const visible =
+    filter === "needs_you"
+      ? inbox.filter((c) => c.needs_staff)
+      : filter === "undelivered"
+        ? inbox.filter((c) => c.failed_messages > 0)
+        : inbox;
 
   return (
     <Page narrow>
@@ -35,7 +55,19 @@ export default async function InboxPage() {
 
       {!settings.connected ? (
         <p className="panel panel-attn m-0 p-4 text-sm">
-          <strong>This studio has no WhatsApp number yet.</strong> Whoever runs the server connects one. Until then nothing arrives here.
+          <strong>This studio has no WhatsApp number yet.</strong> Connect one in{" "}
+          <Link href="/studio" className="font-semibold underline">
+            Billing &amp; API
+          </Link>
+          . Until then nothing arrives here.
+        </p>
+      ) : settings.meta_token_expired ? (
+        <p className="panel panel-attn m-0 p-4 text-sm">
+          <strong>WhatsApp access token expired (error 190).</strong> Reconnect your Meta channel in{" "}
+          <Link href="/studio" className="font-semibold underline">
+            Billing &amp; API
+          </Link>{" "}
+          to resume sending.
         </p>
       ) : !settings.live ? (
         <p className="panel m-0 p-4 text-sm">
@@ -43,14 +75,38 @@ export default async function InboxPage() {
         </p>
       ) : null}
 
-      <BotSettings settings={settings} canChange={studio.capabilities.includes("manage_messaging")} />
-
-      <section aria-label="Conversations" className="panel flex flex-col gap-1.5 p-3 sm:p-4">
-        {inbox.length === 0 ? (
+      <section aria-label="Conversations" className="panel flex flex-col gap-2 p-3 sm:p-4">
+        <nav aria-label="Conversation filters" className="flex flex-wrap gap-1.5 px-1 pb-1">
+          <Link
+            href="/inbox"
+            className={`btn min-h-[40px] text-sm ${filter === "all" ? "btn-dark" : "btn-ghost"}`}
+          >
+            All ({inbox.length})
+          </Link>
+          <Link
+            href="/inbox?filter=needs_you"
+            className={`btn min-h-[40px] text-sm ${filter === "needs_you" ? "btn-dark" : "btn-ghost"}`}
+          >
+            Needs you ({waiting})
+          </Link>
+          <Link
+            href="/inbox?filter=undelivered"
+            className={`btn min-h-[40px] text-sm ${filter === "undelivered" ? "btn-dark" : "btn-ghost"}`}
+          >
+            Undelivered ({undelivered})
+          </Link>
+        </nav>
+        {inbox.length === 0 && filter === "all" ? (
           <EmptyState title="No messages yet">When a parent or student writes to the studio&apos;s number, it shows up here.</EmptyState>
+        ) : visible.length === 0 ? (
+          <EmptyState title={filter === "undelivered" ? "No undelivered messages" : "Nobody is waiting"}>
+            {filter === "undelivered"
+              ? "Every outgoing WhatsApp message sent without a delivery failure."
+              : "Every conversation has been answered or handled by the bot."}
+          </EmptyState>
         ) : (
           <ul className="m-0 flex list-none flex-col gap-1.5 p-0" data-live>
-            {inbox.map((c) => {
+            {visible.map((c) => {
               const who = whoIs(c);
               return (
                 <li key={c.id}>
@@ -73,6 +129,7 @@ export default async function InboxPage() {
                     </span>
                     <span className={`truncate text-sm ${c.unread > 0 ? "font-semibold" : "soft"}`}>{c.preview ?? ""}</span>
                     <span className="flex items-center justify-end gap-1.5">
+                      {c.failed_messages > 0 ? <span className="tag tag-attn">Undelivered</span> : null}
                       {c.needs_staff ? <span className="tag tag-attn">Needs you</span> : null}
                       {c.unread > 0 ? (
                         <span className="tag tag-dark tabular-nums">
@@ -87,6 +144,13 @@ export default async function InboxPage() {
             })}
           </ul>
         )}
+      </section>
+
+      <section aria-labelledby="inbox-tools-title" className="flex flex-col gap-3">
+        <SectionHeader id="inbox-tools-title" title="Start chats, bot &amp; credits" />
+        <StartAndTemplates templates={templates} canManage={canManage} />
+        <BotSettings settings={settings} canChange={canManage} />
+        {wallet ? <MessageWalletCard wallet={wallet} canTopUp={studio.capabilities.includes("manage_billing")} /> : null}
       </section>
     </Page>
   );

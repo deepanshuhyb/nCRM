@@ -15,6 +15,7 @@ use ncrm_api::{router, AppState};
 use ncrm_core::auth::{AuthConfig, CodeSender, PendingCode};
 use ncrm_core::branches::{self, NewBranch};
 use ncrm_core::db::TenantTx;
+use ncrm_core::email::{EmailMessage, EmailSender};
 use ncrm_core::orgs::{self, NewOrganization, Organization};
 use ncrm_core::staff::{self, NewStaff, StaffRole};
 use serde_json::Value;
@@ -25,6 +26,7 @@ pub struct TestApp {
     pub pool: PgPool,
     pub router: Router,
     pub codes: Arc<Mutex<Vec<PendingCode>>>,
+    pub emails: Arc<Mutex<Vec<EmailMessage>>>,
 }
 
 pub struct Reply {
@@ -64,13 +66,16 @@ impl TestApp {
         adjust: impl FnOnce(&mut AppState),
     ) -> Self {
         let (sender, codes) = CodeSender::capture();
+        let (email_sender, emails) = EmailSender::capture();
         let auth = AuthConfig::new(vec![9u8; 32]).unwrap();
         let mut state = AppState::with_security(pool.clone(), auth, sender, security);
+        state.email_sender = email_sender;
         adjust(&mut state);
         TestApp {
             pool,
             router: router(state),
             codes,
+            emails,
         }
     }
 

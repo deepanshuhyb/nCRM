@@ -4,16 +4,19 @@
 use std::io::Write;
 
 use ncrm_core::access::Actor;
+use ncrm_core::batches::{self, NewBatch, Slot};
 use ncrm_core::branches::{self, NewBranch};
 use ncrm_core::db::{TenantTx, MIGRATOR};
+use ncrm_core::enrollments;
 use ncrm_core::import::{self, ImportOptions, Outcome};
 use ncrm_core::orgs::{self, NewOrganization, Organization};
+use ncrm_core::plans::{self, NewPlan, PlanKind};
 use ncrm_core::staff::{self, NewStaff, Staff, StaffRole};
 use ncrm_core::students::{self, NewContact, NewStudent, Relation};
 use ncrm_core::Error;
 use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
 use sqlx::PgPool;
-use time::macros::date;
+use time::macros::{date, time};
 use uuid::Uuid;
 
 async fn studio(pool: &PgPool, slug: &str) -> (Organization, Staff, Staff, Uuid) {
@@ -47,6 +50,14 @@ async fn studio(pool: &PgPool, slug: &str) -> (Organization, Staff, Staff, Uuid)
             ..NewBranch::default()
         },
     )
+    .await
+    .unwrap();
+    // Multi-branch studios require Growth tier or above.
+    sqlx::query(
+        "UPDATE subscriptions SET plan_code = 'growth', status = 'active' WHERE org_id = $1",
+    )
+    .bind(org.id)
+    .execute(tx.conn())
     .await
     .unwrap();
     branches::create(
@@ -433,4 +444,97 @@ async fn the_template_we_hand_out_reads_back_exactly(pool: PgPool) {
         assert_eq!(row.contacts[0].relation, Relation::Mother);
         assert!(row.notes.is_empty(), "{:?}", row.notes);
     }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn importing_with_class_and_backdated_join_date_enrolls_cleanly(pool: PgPool) {
+    let (org, desk, _, branch_id) = studio(&pool, "alpha").await;
+    let mut tx = TenantTx::begin(&pool, org.id).await.unwrap();
+    let owner = staff::create(
+        &mut tx,
+        NewStaff {
+            name: "Owner".into(),
+            phone: "+919800000001".into(),
+            role: StaffRole::Owner,
+            branch_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let owner_actor = actor(&owner);
+    let batch = batches::create(
+        &mut tx,
+        owner_actor,
+        NewBatch {
+            name: "Kathak".into(),
+            style: None,
+            branch_id,
+            room_id: None,
+            instructor_id: None,
+            capacity: Some(2),
+            drop_in_capacity: None,
+            starts_on: None,
+            ends_on: None,
+            slots: vec![Slot {
+                weekday: 2,
+                starts_at: time!(18:00),
+                ends_at: time!(19:00),
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    let pack = plans::create(
+        &mut tx,
+        owner_actor,
+        NewPlan {
+            name: "8 Classes".into(),
+            kind: PlanKind::Pack,
+            price_paise: 300_000,
+            classes: Some(8),
+            valid_days: Some(45),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pack.kind, PlanKind::Pack);
+
+    // Even when joined_on is 3 years ago, Class enrollment succeeds (starts today).
+    let csv = concat!(
+        "Name,Phone,Joined on,Branch,Class,Plan\n",
+        "Aarav,9876543210,03/04/2023,Hauz Khas,Kathak,\n",
+        "Bela,9876543211,03/04/2023,Hauz Khas,Kathak,8 Classes\n",
+        "Chirag,9876543212,03/04/2023,Hauz Khas,Kathak,\n",
+    );
+    let sheet = import::read_sheet(csv.as_bytes()).unwrap();
+    let p = import::preview(&mut tx, actor(&desk), &sheet, &ImportOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(p.ready, 2);
+    assert_eq!(p.cannot_import, 1);
+    assert_eq!(
+        p.rows[1].outcome,
+        Outcome::CannotImport,
+        "pack plan must fail"
+    );
+    assert_eq!(
+        p.rows[2].outcome,
+        Outcome::Ready,
+        "capacity=2 still fits Aarav + Chirag"
+    );
+
+    let res = import::commit(&mut tx, actor(&desk), &sheet, &ImportOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(res.added, 2);
+    assert_eq!(res.enrolled, 2);
+    let detail = batches::get(&mut tx, actor(&desk), batch.summary.batch.id)
+        .await
+        .unwrap();
+    assert_eq!(detail.roster.unwrap().len(), 2);
+    let list = students::list(&mut tx, Default::default()).await.unwrap();
+    let enrs = enrollments::for_student(&mut tx, list.items[0].id)
+        .await
+        .unwrap();
+    assert_eq!(enrs.len(), 1);
 }

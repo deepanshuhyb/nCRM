@@ -21,9 +21,11 @@ export type ClassInitial = {
   room_id: string | null;
   instructor_id: string | null;
   capacity: number | null;
+  drop_in_capacity?: number | null;
   starts_on: string;
   ends_on: string | null;
   active: boolean;
+  version: number;
   slots: Slot[];
   enrolled: number;
 };
@@ -59,6 +61,7 @@ export function ClassForm({
   const [roomId, setRoomId] = useState(initial?.room_id ?? "");
   const [instructorId, setInstructorId] = useState(initial?.instructor_id ?? "");
   const [capacity, setCapacity] = useState(initial?.capacity != null ? String(initial.capacity) : "");
+  const [dropInCap, setDropInCap] = useState(initial?.drop_in_capacity != null ? String(initial.drop_in_capacity) : "");
   const [startsOn, setStartsOn] = useState(initial?.starts_on ?? today);
   const [endsOn, setEndsOn] = useState(initial?.ends_on ?? "");
   const [groups, setGroups] = useState<TimeGroup[]>(groupsFrom(initial?.slots ?? []));
@@ -90,10 +93,12 @@ export function ClassForm({
       room_id: roomId || null,
       instructor_id: instructorId || null,
       capacity: capacity.trim() ? Number(capacity) : null,
+      drop_in_capacity: dropInCap.trim() ? Number(dropInCap) : null,
       starts_on: startsOn || (editing ? initial.starts_on : null),
       ends_on: endsOn || null,
       active,
       slots: slots(),
+      ...(editing ? { version: initial.version } : {}),
     };
   }
 
@@ -107,6 +112,7 @@ export function ClassForm({
     if (!name.trim()) return fix("class-name", "Give the class a name.");
     if (!branchId) return fix("class-branch", "Choose the branch.");
     if (capacity.trim() && !/^\d+$/.test(capacity.trim())) return fix("class-capacity", "Capacity is a whole number.");
+    if (dropInCap.trim() && !/^\d+$/.test(dropInCap.trim())) return fix("class-dropin-cap", "Drop-in cap is a whole number.");
     if (active && slots().length === 0) return setError("Pick at least one day.");
     setBusy(true);
     try {
@@ -116,7 +122,7 @@ export function ClassForm({
         router.refresh();
       } else {
         const created = await apiSend<BatchDetail>("POST", "/batches", body(true));
-        router.push(`/classes/${created.id}`);
+        router.push(`/classes/${created.id}?created=1`);
         router.refresh();
       }
     } catch (err) {
@@ -232,7 +238,7 @@ export function ClassForm({
             </select>
           </div>
         </div>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <label htmlFor="class-capacity" className="field-label">
               Most students
@@ -245,6 +251,21 @@ export function ClassForm({
               maxLength={3}
               placeholder={room?.capacity ? `Room holds ${room.capacity}` : "No limit"}
               onChange={(e) => setCapacity(e.target.value)}
+              autoComplete="off"
+            />
+          </div>
+          <div>
+            <label htmlFor="class-dropin-cap" className="field-label">
+              Drop-in spots <span className="muted font-normal">(optional)</span>
+            </label>
+            <input
+              id="class-dropin-cap"
+              className="field"
+              inputMode="numeric"
+              value={dropInCap}
+              maxLength={3}
+              placeholder="Any free seat"
+              onChange={(e) => setDropInCap(e.target.value)}
               autoComplete="off"
             />
           </div>

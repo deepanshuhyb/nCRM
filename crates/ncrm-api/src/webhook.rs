@@ -87,6 +87,7 @@ pub async fn deliver(
                 wa_message_id,
                 text,
                 profile_name,
+                media,
             } => {
                 let Some(org_id) = messaging::studio_for_number(&state.pool, &to_number_id).await?
                 else {
@@ -94,7 +95,7 @@ pub async fn deliver(
                     continue;
                 };
                 let mut tx = TenantTx::begin(&state.pool, org_id).await?;
-                let got = messaging::receive(
+                let got = messaging::receive_incoming(
                     &mut tx,
                     &Incoming {
                         from,
@@ -102,6 +103,7 @@ pub async fn deliver(
                         text,
                         profile_name,
                     },
+                    media.as_ref(),
                 )
                 .await?;
                 tx.commit().await?;
@@ -145,11 +147,53 @@ pub async fn deliver(
 /// has replied to Meta.
 fn answer_soon(state: &AppState, org_id: Uuid, conversation_id: Uuid) {
     let state = state.clone();
+    let key = state.auth.encryption_key();
     tokio::spawn(async move {
-        match bot::answer(&state.pool, org_id, conversation_id, state.ai.as_ref()).await {
+        match bot::answer_with_secret(
+            &state.pool,
+            org_id,
+            conversation_id,
+            state.ai.as_ref(),
+            &key,
+        )
+        .await
+        {
             Ok(true) => send_soon(&state, org_id),
             Ok(false) => {}
             Err(error) => tracing::warn!(%org_id, %error, "the bot could not answer"),
         }
     });
+}
+
+/// `POST /webhooks/razorpay`: verify per-studio HMAC signature and mark payment link paid.
+pub async fn razorpay(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let signature = headers
+        .get("x-razorpay-signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let key = state.auth.encryption_key();
+    match ncrm_core::fees::process_razorpay_webhook(&state.pool, &key, &body, signature).await {
+        Ok(Some(_)) => {
+            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
+                if let Some(link_id) = json
+                    .pointer("/payload/payment_link/entity/id")
+                    .and_then(|v| v.as_str())
+                {
+                    if let Ok(Some(org_id)) =
+                        ncrm_core::fees::org_for_razorpay_link(&state.pool, link_id).await
+                    {
+                        send_soon(&state, org_id);
+                    }
+                }
+            }
+            Ok(StatusCode::OK)
+        }
+        Ok(None) => Ok(StatusCode::OK),
+        Err(ncrm_core::Error::Forbidden) => Ok(StatusCode::UNAUTHORIZED),
+        Err(e) => Err(e.into()),
+    }
 }

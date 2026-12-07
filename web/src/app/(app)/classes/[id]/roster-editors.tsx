@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { BackdatableDate } from "@/components/backdatable-date";
 import { ApiError, apiSend } from "@/lib/api-client";
@@ -21,34 +21,38 @@ export function AddToClass({
   today: string;
 }) {
   const router = useRouter();
+  const searchRef = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<StudentListItem[]>([]);
+  const [settled, setSettled] = useState<{ q: string; items: StudentListItem[] } | null>(null);
   const [picked, setPicked] = useState<StudentListItem | null>(null);
   const [planId, setPlanId] = useState(plans.length === 1 ? plans[0].id : "");
   const [startsOn, setStartsOn] = useState(today);
   const [error, setError] = useState<string | null>(null);
+  const [addedNote, setAddedNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const trimmed = query.trim();
+  const searching = open && !picked && trimmed.length >= 2 && settled?.q !== trimmed;
 
   // Search as they type, after a short pause, and ignore stale answers.
   useEffect(() => {
-    const q = query.trim();
-    if (!open || picked || q.length < 2) return;
+    if (!open || picked || trimmed.length < 2) return;
     let stale = false;
     const timer = setTimeout(async () => {
       try {
-        const params = new URLSearchParams({ q: q.slice(0, 80), status: "active", limit: "8" });
+        const params = new URLSearchParams({ q: trimmed.slice(0, 80), status: "active", limit: "8" });
         const page = await apiSend<Page<StudentListItem>>("GET", `/students?${params.toString()}`);
-        if (!stale) setResults(page.items);
+        if (!stale) setSettled({ q: trimmed, items: page.items });
       } catch {
-        if (!stale) setResults([]);
+        if (!stale) setSettled({ q: trimmed, items: [] });
       }
     }, 250);
     return () => {
       stale = true;
       clearTimeout(timer);
     };
-  }, [query, open, picked]);
+  }, [trimmed, open, picked]);
 
   if (!open) {
     return (
@@ -58,11 +62,15 @@ export function AddToClass({
     );
   }
 
-  async function submit(e: FormEvent) {
-    e.preventDefault();
-    if (!picked) return setError("Choose a student first.");
+  async function save(keepOpen: boolean) {
+    if (!picked) {
+      searchRef.current?.focus();
+      return setError("Choose a student first.");
+    }
     setError(null);
+    setAddedNote(null);
     setBusy(true);
+    const addedName = picked.name;
     try {
       await apiSend("POST", `/students/${picked.id}/enrollments`, {
         batch_id: batchId,
@@ -71,8 +79,13 @@ export function AddToClass({
       });
       setPicked(null);
       setQuery("");
-      setResults([]);
-      setOpen(false);
+      setSettled(null);
+      if (keepOpen) {
+        setAddedNote(`${addedName} added to this class.`);
+        requestAnimationFrame(() => searchRef.current?.focus());
+      } else {
+        setOpen(false);
+      }
       router.refresh();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Something went wrong. Try again.");
@@ -81,10 +94,20 @@ export function AddToClass({
     }
   }
 
-  const shown = query.trim().length >= 2 ? results : [];
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    void save(false);
+  }
+
+  const shown = trimmed.length >= 2 && settled?.q === trimmed ? settled.items : [];
 
   return (
     <form onSubmit={submit} noValidate className="row flex flex-col gap-3 p-4">
+      {addedNote ? (
+        <p role="status" className="accent-text m-0 text-sm font-semibold">
+          {addedNote}
+        </p>
+      ) : null}
       {picked ? (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span>
@@ -101,6 +124,7 @@ export function AddToClass({
             Find a student
           </label>
           <input
+            ref={searchRef}
             id="roster-search"
             className="field"
             type="search"
@@ -108,13 +132,18 @@ export function AddToClass({
             maxLength={80}
             placeholder="Name or phone number"
             autoComplete="off"
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setAddedNote(null);
+            }}
             aria-describedby="roster-search-help"
           />
           <p id="roster-search-help" className="muted m-0 mt-1 text-[13px]">
-            Active students only.
+            Active students only. Type at least 2 characters.
           </p>
-          {shown.length > 0 ? (
+          {searching ? (
+            <p className="muted m-0 mt-2 text-sm">Searching…</p>
+          ) : shown.length > 0 ? (
             <ul className="m-0 mt-2 flex list-none flex-col gap-1 p-0" aria-label="Matching students">
               {shown.map((s) => {
                 const already = inClass.includes(s.id);
@@ -133,8 +162,8 @@ export function AddToClass({
                 );
               })}
             </ul>
-          ) : query.trim().length >= 2 ? (
-            <p className="muted m-0 mt-2 text-sm">No active student matches yet.</p>
+          ) : trimmed.length >= 2 ? (
+            <p className="muted m-0 mt-2 text-sm">No active students match &ldquo;{trimmed}&rdquo;.</p>
           ) : null}
         </div>
       )}
@@ -170,7 +199,17 @@ export function AddToClass({
         <button type="submit" className="btn btn-primary" disabled={busy || !picked}>
           {busy ? "Adding…" : "Add to class"}
         </button>
-        <button type="button" className="btn btn-quiet" onClick={() => setOpen(false)}>
+        <button type="button" className="btn btn-ghost" disabled={busy || !picked} onClick={() => void save(true)}>
+          Save &amp; add another
+        </button>
+        <button
+          type="button"
+          className="btn btn-quiet"
+          onClick={() => {
+            setAddedNote(null);
+            setOpen(false);
+          }}
+        >
           Cancel
         </button>
       </div>

@@ -2,9 +2,11 @@ import { cookies } from "next/headers";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 
+import { QuickJump } from "@/components/quick-jump";
 import { BottomNav, SideNav, SignOutButton, StudioSwitcher, ThemeToggle } from "@/components/shell-controls";
 import { getMe } from "@/lib/api-server";
-import { navFor } from "@/lib/nav";
+import { groupedNavFor, navFor } from "@/lib/nav";
+import { ROLE_LABEL } from "@/lib/types";
 
 /**
  * The signed-in app. The API confirms the session on every render; anyone
@@ -19,6 +21,8 @@ export default async function AppLayout({ children }: LayoutProps<"/">) {
   if (!me.studio) redirect("/choose-studio");
   const theme = (await cookies()).get("ncrm_theme")?.value === "emerald" ? "emerald" : "daylight";
   const nav = navFor(me.studio.capabilities);
+  const navGroups = groupedNavFor(me.studio.capabilities);
+  const canSearchStudents = me.studio.capabilities.includes("manage_students");
   const studios = me.memberships.map((m) => ({ orgId: m.org_id, name: m.org_name }));
 
   return (
@@ -30,8 +34,14 @@ export default async function AppLayout({ children }: LayoutProps<"/">) {
         <Link href="/" className="brand px-3 pb-1">
           ncrm
         </Link>
-        <p className="caption m-0 mb-4 truncate px-3 font-semibold">{me.studio.org_name}</p>
-        <SideNav items={nav} />
+        <div className="mb-3 px-3">
+          <p className="caption m-0 truncate font-semibold">{me.studio.org_name}</p>
+          <p className="muted m-0 mt-0.5 truncate text-[13px]">
+            {me.studio.staff_name} · {ROLE_LABEL[me.studio.role]}
+          </p>
+        </div>
+        <QuickJump items={nav} canSearchStudents={canSearchStudents} />
+        <SideNav groups={navGroups} />
         <div className="flex-1" />
         <StudioSwitcher current={me.studio.org_id} studios={studios} />
         <div className="flex items-center justify-between gap-2">
@@ -47,9 +57,56 @@ export default async function AppLayout({ children }: LayoutProps<"/">) {
           <div className="flex-1" />
           <StudioSwitcher current={me.studio.org_id} studios={studios} />
           <ThemeToggle initial={theme} />
+          <QuickJump items={nav} canSearchStudents={canSearchStudents} compact />
           <SignOutButton />
         </header>
         <main id="main" className="main">
+          {!me.studio.subscription_active ? (
+            <div
+              role="status"
+              className="panel mb-5 flex flex-wrap items-center justify-between gap-3 border-[var(--attn)] p-4"
+            >
+              <div className="min-w-0 flex-1">
+                <p className="m-0 font-bold">
+                  {me.studio.subscription_status === "trialing"
+                    ? "Your 14-day free trial has ended."
+                    : "Your studio subscription is inactive or past due."}
+                </p>
+                <p className="caption m-0 mt-0.5">
+                  {me.studio.capabilities.includes("manage_billing")
+                    ? "Dashboard data stays readable, while adding students, classes, and messages is paused until you choose or renew a plan."
+                    : "Ask your studio owner to renew the subscription under Studio settings."}
+                </p>
+              </div>
+              {me.studio.capabilities.includes("manage_billing") ? (
+                <Link href="/studio" className="btn btn-primary min-h-[44px] shrink-0">
+                  Choose plan
+                </Link>
+              ) : null}
+            </div>
+          ) : null}
+          {!me.email_verified ? (
+            <div
+              role="status"
+              className="panel mb-5 flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+            >
+              <p className="caption m-0 min-w-0 flex-1">
+                {me.email
+                  ? "Verify your email address so you can reset your password and recover your account."
+                  : "Add and verify an email address so you can sign in and reset your password."}
+              </p>
+              <Link
+                href={
+                  me.email
+                    ? `/verify-email?email=${encodeURIComponent(me.email)}&next=/`
+                    : "/more#account"
+                }
+                className="btn btn-ghost min-h-[44px] shrink-0"
+              >
+                {me.email ? "Verify email" : "Add email"}
+              </Link>
+            </div>
+          ) : null}
           {children}
         </main>
       </div>

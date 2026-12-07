@@ -21,9 +21,13 @@ use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::access::{Actor, Capability};
+use crate::bot::{
+    AiConfig, AiProvider, DEFAULT_AI_BASE, DEFAULT_AI_MODEL, DEFAULT_OPENAI_BASE,
+    DEFAULT_OPENAI_MODEL,
+};
 use crate::db::TenantTx;
-use crate::whatsapp::{MessageSender, SendError};
-use crate::{validate, Error, Result};
+use crate::whatsapp::{InboundMedia, MessageSender, SendError};
+use crate::{crypto, phone, validate, Error, Result};
 
 /// How long the bot stays quiet after a person on the team replies.
 pub const STAFF_TAKEOVER_HOURS: i64 = 12;
@@ -97,6 +101,7 @@ pub struct Conversation {
     pub bot_paused: bool,
     /// Whether a free-text reply would be delivered right now.
     pub can_reply: bool,
+    pub failed_messages: i64,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -107,6 +112,10 @@ pub struct Message {
     pub staff_name: Option<String>,
     pub body: String,
     pub status: MessageStatus,
+    pub error_code: Option<i32>,
+    pub media_id: Option<String>,
+    pub media_mime: Option<String>,
+    pub media_filename: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     /// The studio's date and clock time for `created_at`.
@@ -136,14 +145,106 @@ pub struct Settings {
     /// Messages really go out (WhatsApp is configured on the server).
     /// When false they are only written to the server's log.
     pub live: bool,
-    /// An AI key is configured, so "AI" mode will use it.
+    /// Either a platform key or the studio's own key is configured.
     pub ai_available: bool,
+    pub ai_provider: AiProvider,
+    pub ai_model: Option<String>,
+    pub ai_base_url: Option<String>,
+    pub has_own_ai_key: bool,
+    pub has_studio_waba_token: bool,
+    pub meta_token_expired: bool,
     pub waiting: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SettingsEdit {
     pub bot_mode: BotMode,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct AiSettingsEdit {
+    pub provider: AiProvider,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct WaTemplate {
+    pub id: Uuid,
+    pub name: String,
+    pub language: String,
+    pub category: String,
+    pub body: String,
+    pub param_count: i16,
+    pub approved: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewTemplate {
+    pub name: String,
+    #[serde(default = "default_lang")]
+    pub language: String,
+    #[serde(default = "default_cat")]
+    pub category: String,
+    pub body: String,
+}
+
+fn default_lang() -> String {
+    "en".into()
+}
+
+fn default_cat() -> String {
+    "utility".into()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StartConversation {
+    pub phone: String,
+    pub template_id: Uuid,
+    #[serde(default)]
+    pub params: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SendTemplate {
+    pub template_id: Uuid,
+    #[serde(default)]
+    pub params: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct WalletEntry {
+    pub id: Uuid,
+    pub kind: String,
+    pub credits: i32,
+    pub category: Option<String>,
+    pub note: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MessageWallet {
+    pub credits_balance: i32,
+    pub used_this_month: i64,
+    pub entries: Vec<WalletEntry>,
+    pub live_billing: bool,
+    pub packs: &'static [crate::billing::WalletPack],
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TopUpWallet {
+    pub credits: i32,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 const CONVERSATION_SELECT: &str = "
@@ -160,7 +261,13 @@ const CONVERSATION_SELECT: &str = "
              ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS preview,
            c.unread, c.needs_staff,
            coalesce(c.bot_paused_until > now(), false) AS bot_paused,
-           coalesce(c.last_inbound_at > now() - make_interval(hours => $1), false) AS can_reply
+           coalesce(c.last_inbound_at > now() - make_interval(hours => $1), false) AS can_reply,
+           (SELECT count(*)::bigint
+              FROM messages m
+             WHERE m.org_id = c.org_id
+               AND m.conversation_id = c.id
+               AND m.direction = 'out'
+               AND m.status = 'failed') AS failed_messages
       FROM conversations c
       JOIN organizations o ON o.id = c.org_id
       LEFT JOIN contacts k ON k.org_id = c.org_id AND k.phone = c.phone";
@@ -201,7 +308,8 @@ pub async fn thread(tx: &mut TenantTx, actor: Actor, id: Uuid) -> Result<Thread>
         .await?;
     let conversation = conversation(tx, id).await?;
     let mut messages = sqlx::query_as::<_, Message>(
-        "SELECT m.id, m.direction, m.author, st.name AS staff_name, m.body, m.status, m.created_at,
+        "SELECT m.id, m.direction, m.author, st.name AS staff_name, m.body, m.status, m.error_code,
+                m.media_id, m.media_mime, m.media_filename, m.created_at,
                 studio_date(m.org_id, m.created_at) AS on_date,
                 to_char(m.created_at AT TIME ZONE o.timezone, 'HH24:MI') AS at_time
            FROM messages m
@@ -269,9 +377,35 @@ async fn insert_outgoing(
     staff_id: Option<Uuid>,
     text: &str,
 ) -> Result<Uuid> {
+    insert_outgoing_full(
+        tx,
+        conversation_id,
+        author,
+        staff_id,
+        text,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_outgoing_full(
+    tx: &mut TenantTx,
+    conversation_id: Uuid,
+    author: Author,
+    staff_id: Option<Uuid>,
+    text: &str,
+    template: Option<&str>,
+    template_language: Option<&str>,
+    template_params: Option<&serde_json::Value>,
+) -> Result<Uuid> {
     let id = sqlx::query_scalar(
-        "INSERT INTO messages (org_id, conversation_id, direction, author, staff_id, body, status)
-         VALUES ($1, $2, 'out', $3, $4, $5, 'queued')
+        "INSERT INTO messages
+            (org_id, conversation_id, direction, author, staff_id, body,
+             template, template_language, template_params, status)
+         VALUES ($1, $2, 'out', $3, $4, $5, $6, $7, $8, 'queued')
          RETURNING id",
     )
     .bind(tx.org_id())
@@ -279,43 +413,671 @@ async fn insert_outgoing(
     .bind(author)
     .bind(staff_id)
     .bind(text)
+    .bind(template)
+    .bind(template_language)
+    .bind(template_params)
     .fetch_one(tx.conn())
     .await?;
     Ok(id)
 }
 
+/// Media attachment info for `GET /inbox/media/{message_id}`.
+pub async fn media_info(
+    tx: &mut TenantTx,
+    actor: Actor,
+    message_id: Uuid,
+) -> Result<(String, Option<String>, Option<String>)> {
+    actor.require(Capability::UseInbox)?;
+    let found: Option<(Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT media_id, media_mime, media_filename FROM messages WHERE id = $1")
+            .bind(message_id)
+            .fetch_optional(tx.conn())
+            .await?;
+    let Some((Some(media_id), mime, filename)) = found else {
+        return Err(Error::NotFound);
+    };
+    Ok((media_id, mime, filename))
+}
+
+// --------------------------------------------------------- approved templates
+
+fn template_param_count(body: &str) -> Result<i16> {
+    let mut max_n: usize = 0;
+    let mut rest = body;
+    while let Some(pos) = rest.find("{{") {
+        rest = &rest[pos + 2..];
+        let Some(end) = rest.find("}}") else {
+            return Err(Error::Invalid("Unclosed template placeholder `{{`.".into()));
+        };
+        let num_str = rest[..end].trim();
+        let Ok(n) = num_str.parse::<usize>() else {
+            return Err(Error::Invalid(
+                "Template placeholders must be numbers like {{1}}, {{2}}.".into(),
+            ));
+        };
+        if !(1..=10).contains(&n) {
+            return Err(Error::Invalid(
+                "Template placeholders must be between {{1}} and {{10}}.".into(),
+            ));
+        }
+        max_n = max_n.max(n);
+        rest = &rest[end + 2..];
+    }
+    Ok(max_n as i16)
+}
+
+fn render_template_body(body: &str, expected: i16, params: &[String]) -> Result<String> {
+    if params.len() != expected as usize {
+        return Err(Error::Invalid(format!(
+            "This template needs {expected} value(s)."
+        )));
+    }
+    let mut out = body.to_string();
+    for (idx, val) in params.iter().enumerate() {
+        let clean = validate::required(val, 250, "Template value")?;
+        out = out.replace(&format!("{{{{{}}}}}", idx + 1), &clean);
+    }
+    Ok(out)
+}
+
+pub async fn list_templates(tx: &mut TenantTx, actor: Actor) -> Result<Vec<WaTemplate>> {
+    actor.require(Capability::UseInbox)?;
+    let rows = sqlx::query_as::<_, WaTemplate>(
+        "SELECT id, name, language, category, body, param_count, approved, created_at
+           FROM wa_templates
+          ORDER BY name, language",
+    )
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
+pub async fn create_template(
+    tx: &mut TenantTx,
+    actor: Actor,
+    new: NewTemplate,
+) -> Result<WaTemplate> {
+    actor.require(Capability::ManageMessaging)?;
+    let name = new.name.trim().to_string();
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(Error::Invalid(
+            "Template names use lowercase letters, digits and underscores only.".into(),
+        ));
+    }
+    let language = validate::required(&new.language, 16, "Language")?;
+    if !matches!(
+        new.category.as_str(),
+        "utility" | "marketing" | "authentication"
+    ) {
+        return Err(Error::Invalid(
+            "Choose utility, marketing, or authentication.".into(),
+        ));
+    }
+    let body = validate::required(&new.body, 1024, "Template wording")?;
+    let param_count = template_param_count(&body)?;
+    let tpl = sqlx::query_as::<_, WaTemplate>(
+        "INSERT INTO wa_templates (org_id, name, language, category, body, param_count)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, name, language, category, body, param_count, approved, created_at",
+    )
+    .bind(tx.org_id())
+    .bind(&name)
+    .bind(&language)
+    .bind(&new.category)
+    .bind(&body)
+    .bind(param_count)
+    .fetch_one(tx.conn())
+    .await?;
+    crate::audit::record(
+        tx,
+        crate::audit::NewAuditEntry {
+            actor_staff_id: Some(actor.staff_id),
+            action: "messaging.template_created".into(),
+            entity: "wa_template".into(),
+            entity_id: Some(tpl.id),
+            detail: serde_json::json!({ "name": tpl.name }),
+        },
+    )
+    .await?;
+    Ok(tpl)
+}
+
+pub async fn delete_template(tx: &mut TenantTx, actor: Actor, id: Uuid) -> Result<()> {
+    actor.require(Capability::ManageMessaging)?;
+    let done = sqlx::query("DELETE FROM wa_templates WHERE id = $1")
+        .bind(id)
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
+    if done == 0 {
+        return Err(Error::NotFound);
+    }
+    Ok(())
+}
+
+/// Start (or reopen) a WhatsApp conversation using an approved template.
+pub async fn start_conversation(
+    tx: &mut TenantTx,
+    actor: Actor,
+    req: StartConversation,
+) -> Result<Thread> {
+    actor.require(Capability::UseInbox)?;
+    let formatted_phone = phone::normalize(&req.phone)?;
+    let tpl = sqlx::query_as::<_, WaTemplate>(
+        "SELECT id, name, language, category, body, param_count, approved, created_at
+           FROM wa_templates WHERE id = $1",
+    )
+    .bind(req.template_id)
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or_else(|| Error::Invalid("Choose an approved template.".into()))?;
+    if !tpl.approved {
+        return Err(Error::Invalid("This template is not approved yet.".into()));
+    }
+    let rendered = render_template_body(&tpl.body, tpl.param_count, &req.params)?;
+    let conv_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO conversations (org_id, phone, bot_paused_until, last_message_at)
+         VALUES ($1, $2, now() + make_interval(hours => $3), now())
+         ON CONFLICT (org_id, phone) DO UPDATE
+            SET bot_paused_until = now() + make_interval(hours => $3),
+                last_message_at = now(),
+                needs_staff = false
+         RETURNING id",
+    )
+    .bind(tx.org_id())
+    .bind(&formatted_phone)
+    .bind(STAFF_TAKEOVER_HOURS as i32)
+    .fetch_one(tx.conn())
+    .await?;
+    let params_json = serde_json::to_value(&req.params).unwrap_or(serde_json::json!([]));
+    insert_outgoing_full(
+        tx,
+        conv_id,
+        Author::Staff,
+        Some(actor.staff_id),
+        &rendered,
+        Some(&tpl.name),
+        Some(&tpl.language),
+        Some(&params_json),
+    )
+    .await?;
+    thread(tx, actor, conv_id).await
+}
+
+/// Send an approved template on an existing conversation (works even after 24h).
+pub async fn send_template_in_thread(
+    tx: &mut TenantTx,
+    actor: Actor,
+    conversation_id: Uuid,
+    req: SendTemplate,
+) -> Result<Thread> {
+    actor.require(Capability::UseInbox)?;
+    let _ = conversation(tx, conversation_id).await?;
+    let tpl = sqlx::query_as::<_, WaTemplate>(
+        "SELECT id, name, language, category, body, param_count, approved, created_at
+           FROM wa_templates WHERE id = $1",
+    )
+    .bind(req.template_id)
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or_else(|| Error::Invalid("Choose an approved template.".into()))?;
+    if !tpl.approved {
+        return Err(Error::Invalid("This template is not approved yet.".into()));
+    }
+    let rendered = render_template_body(&tpl.body, tpl.param_count, &req.params)?;
+    let params_json = serde_json::to_value(&req.params).unwrap_or(serde_json::json!([]));
+    insert_outgoing_full(
+        tx,
+        conversation_id,
+        Author::Staff,
+        Some(actor.staff_id),
+        &rendered,
+        Some(&tpl.name),
+        Some(&tpl.language),
+        Some(&params_json),
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE conversations
+            SET needs_staff = false, unread = 0, last_message_at = now(),
+                bot_paused_until = now() + make_interval(hours => $2)
+          WHERE id = $1",
+    )
+    .bind(conversation_id)
+    .bind(STAFF_TAKEOVER_HOURS as i32)
+    .execute(tx.conn())
+    .await?;
+    thread(tx, actor, conversation_id).await
+}
+
+pub(crate) async fn find_approved_template(
+    tx: &mut TenantTx,
+    name: &str,
+) -> Result<Option<WaTemplate>> {
+    let tpl = sqlx::query_as::<_, WaTemplate>(
+        "SELECT id, name, language, category, body, param_count, approved, created_at
+           FROM wa_templates
+          WHERE name = $1 AND approved
+          ORDER BY (language = 'en') DESC, created_at
+          LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(tpl)
+}
+
+pub(crate) async fn get_template_by_id(
+    tx: &mut TenantTx,
+    template_id: Uuid,
+) -> Result<Option<WaTemplate>> {
+    let tpl = sqlx::query_as::<_, WaTemplate>(
+        "SELECT id, name, language, category, body, param_count, approved, created_at
+           FROM wa_templates
+          WHERE id = $1",
+    )
+    .bind(template_id)
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(tpl)
+}
+
+pub(crate) async fn render_approved_template(
+    tpl: &WaTemplate,
+    params: &[String],
+) -> Result<(String, serde_json::Value)> {
+    if !tpl.approved {
+        return Err(Error::Invalid("This template is not approved yet.".into()));
+    }
+    let rendered = render_template_body(&tpl.body, tpl.param_count, params)?;
+    let params_json = serde_json::to_value(params).unwrap_or(serde_json::json!([]));
+    Ok((rendered, params_json))
+}
+
+pub(crate) async fn can_reply_in_window(tx: &mut TenantTx, phone_str: &str) -> Result<bool> {
+    let formatted = phone::normalize(phone_str)?;
+    let ok: Option<bool> = sqlx::query_scalar(
+        "SELECT coalesce(last_inbound_at > now() - make_interval(hours => $2), false)
+           FROM conversations WHERE phone = $1",
+    )
+    .bind(formatted.as_str())
+    .bind(REPLY_WINDOW_HOURS as i32)
+    .fetch_optional(tx.conn())
+    .await?;
+    Ok(ok.unwrap_or(false))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn queue_for_phone(
+    tx: &mut TenantTx,
+    phone_str: &str,
+    author: Author,
+    staff_id: Option<Uuid>,
+    body: &str,
+    template: Option<&str>,
+    template_language: Option<&str>,
+    template_params: Option<&serde_json::Value>,
+    mark_needs_staff: bool,
+) -> Result<(Uuid, Uuid)> {
+    let formatted = phone::normalize(phone_str)?;
+    let conv_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO conversations (org_id, phone, last_message_at, needs_staff)
+         VALUES ($1, $2, now(), $3)
+         ON CONFLICT (org_id, phone) DO UPDATE
+            SET last_message_at = now(),
+                needs_staff = conversations.needs_staff OR EXCLUDED.needs_staff
+         RETURNING id",
+    )
+    .bind(tx.org_id())
+    .bind(formatted.as_str())
+    .bind(mark_needs_staff)
+    .fetch_one(tx.conn())
+    .await?;
+    let msg_id = insert_outgoing_full(
+        tx,
+        conv_id,
+        author,
+        staff_id,
+        body,
+        template,
+        template_language,
+        template_params,
+    )
+    .await?;
+    Ok((conv_id, msg_id))
+}
+
+/// Studio WhatsApp message wallet balance and recent transactions.
+pub async fn wallet(tx: &mut TenantTx, actor: Actor) -> Result<MessageWallet> {
+    wallet_for_mode(tx, actor, false).await
+}
+
+pub async fn wallet_for_mode(
+    tx: &mut TenantTx,
+    actor: Actor,
+    live_billing: bool,
+) -> Result<MessageWallet> {
+    actor.require(Capability::ManageMessaging)?;
+    sqlx::query(
+        "INSERT INTO message_wallets (org_id, credits_balance)
+         VALUES ($1, 250)
+         ON CONFLICT (org_id) DO NOTHING",
+    )
+    .bind(tx.org_id())
+    .execute(tx.conn())
+    .await?;
+    let credits_balance: i32 =
+        sqlx::query_scalar("SELECT credits_balance FROM message_wallets WHERE org_id = $1")
+            .bind(tx.org_id())
+            .fetch_one(tx.conn())
+            .await?;
+    let today = tx.studio_today().await?;
+    let month_start = today.replace_day(1).expect("every month has a first day");
+    let used_this_month: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(-credits), 0)::bigint
+           FROM wallet_entries
+          WHERE kind = 'usage' AND studio_date(org_id, created_at) >= $1",
+    )
+    .bind(month_start)
+    .fetch_one(tx.conn())
+    .await?;
+    let entries = sqlx::query_as::<_, WalletEntry>(
+        "SELECT id, kind, credits, category, note, created_at
+           FROM wallet_entries
+          ORDER BY created_at DESC, id DESC
+          LIMIT 40",
+    )
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(MessageWallet {
+        credits_balance,
+        used_this_month,
+        entries,
+        live_billing,
+        packs: crate::billing::WALLET_PACKS,
+    })
+}
+
+/// Add message credits to the studio's wallet (`ManageBilling` / owner only).
+pub async fn top_up_wallet(
+    tx: &mut TenantTx,
+    actor: Actor,
+    credits: i32,
+    note: Option<String>,
+) -> Result<MessageWallet> {
+    actor.require(Capability::ManageBilling)?;
+    if !(1..=50_000).contains(&credits) {
+        return Err(Error::Invalid(
+            "Credits must be between 1 and 50,000.".into(),
+        ));
+    }
+    let note = validate::optional(note, 200, "Note")?;
+    sqlx::query(
+        "INSERT INTO message_wallets (org_id, credits_balance)
+         VALUES ($1, 250)
+         ON CONFLICT (org_id) DO NOTHING",
+    )
+    .bind(tx.org_id())
+    .execute(tx.conn())
+    .await?;
+    sqlx::query(
+        "UPDATE message_wallets
+            SET credits_balance = credits_balance + $2, updated_at = now()
+          WHERE org_id = $1",
+    )
+    .bind(tx.org_id())
+    .bind(credits)
+    .execute(tx.conn())
+    .await?;
+    sqlx::query(
+        "INSERT INTO wallet_entries (org_id, kind, credits, note, created_by)
+         VALUES ($1, 'top_up', $2, $3, $4)",
+    )
+    .bind(tx.org_id())
+    .bind(credits)
+    .bind(&note)
+    .bind(actor.staff_id)
+    .execute(tx.conn())
+    .await?;
+    crate::audit::record(
+        tx,
+        crate::audit::NewAuditEntry {
+            actor_staff_id: Some(actor.staff_id),
+            action: "messaging.wallet_topped_up".into(),
+            entity: "organization".into(),
+            entity_id: Some(tx.org_id()),
+            detail: serde_json::json!({ "credits": credits }),
+        },
+    )
+    .await?;
+    wallet(tx, actor).await
+}
+
 // --------------------------------------------------------------- settings
+
+#[derive(sqlx::FromRow)]
+struct SettingsRow {
+    wa_phone_number_id: Option<String>,
+    wa_display_phone: Option<String>,
+    bot_mode: BotMode,
+    ai_provider: String,
+    ai_model: Option<String>,
+    ai_base_url: Option<String>,
+    has_own_key: bool,
+    has_studio_waba_token: bool,
+}
 
 pub async fn settings(
     tx: &mut TenantTx,
     actor: Actor,
     live: bool,
-    ai_available: bool,
+    platform_ai_available: bool,
 ) -> Result<Settings> {
     actor.require(Capability::UseInbox)?;
-    let (number, display_phone, bot_mode): (Option<String>, Option<String>, BotMode) =
-        sqlx::query_as(
-            "SELECT wa_phone_number_id, wa_display_phone, bot_mode FROM organizations WHERE id = $1",
-        )
-        .bind(tx.org_id())
-        .fetch_one(tx.conn())
-        .await?;
+    let row = sqlx::query_as::<_, SettingsRow>(
+        "SELECT wa_phone_number_id, wa_display_phone, bot_mode,
+                ai_provider, ai_model, ai_base_url,
+                (ai_api_key_enc IS NOT NULL) AS has_own_key,
+                (wa_access_token_encrypted IS NOT NULL) AS has_studio_waba_token
+           FROM organizations WHERE id = $1",
+    )
+    .bind(tx.org_id())
+    .fetch_one(tx.conn())
+    .await?;
     let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM conversations WHERE needs_staff")
         .fetch_one(tx.conn())
         .await?;
+    let latest_out_error: Option<i32> = sqlx::query_scalar(
+        "SELECT error_code
+           FROM messages
+          WHERE org_id = $1 AND direction = 'out' AND status IN ('sent', 'delivered', 'read', 'failed')
+          ORDER BY sent_at DESC NULLS LAST, created_at DESC
+          LIMIT 1",
+    )
+    .bind(tx.org_id())
+    .fetch_optional(tx.conn())
+    .await?
+    .flatten();
+    let ai_provider = AiProvider::parse(&row.ai_provider).unwrap_or(AiProvider::Platform);
+    let ai_available = match ai_provider {
+        AiProvider::Platform => platform_ai_available,
+        AiProvider::Anthropic | AiProvider::OpenAi => row.has_own_key,
+        AiProvider::OpenAiCompatible => row.ai_base_url.is_some() && row.has_own_key,
+    };
     Ok(Settings {
-        connected: number.is_some(),
-        display_phone,
-        bot_mode,
+        connected: row.wa_phone_number_id.is_some(),
+        display_phone: row.wa_display_phone,
+        bot_mode: row.bot_mode,
         live,
         ai_available,
+        ai_provider,
+        ai_model: row.ai_model,
+        ai_base_url: row.ai_base_url,
+        has_own_ai_key: row.has_own_key,
+        has_studio_waba_token: row.has_studio_waba_token,
+        meta_token_expired: latest_out_error == Some(190),
         waiting,
     })
+}
+
+/// Update per-studio AI provider, model, base URL and optional encrypted API key.
+pub async fn set_ai_settings(
+    tx: &mut TenantTx,
+    actor: Actor,
+    secret: &[u8],
+    allow_loopback_base: bool,
+    edit: AiSettingsEdit,
+) -> Result<()> {
+    actor.require(Capability::ManageMessaging)?;
+    crate::billing::require_feature(tx, crate::billing::Feature::AiBot).await?;
+    let model = validate::optional(edit.model, 80, "Model name")?;
+    let base_url = validate::optional(edit.base_url, 200, "AI endpoint URL")?
+        .map(|u| u.trim_end_matches('/').to_string());
+    if let Some(ref url) = base_url {
+        let https = url.starts_with("https://");
+        let loopback = allow_loopback_base && url.starts_with("http://127.0.0.1");
+        let lower = url.to_ascii_lowercase();
+        let private_host = lower.contains("://localhost")
+            || lower.contains("://127.")
+            || lower.contains("://0.0.0.0")
+            || lower.contains("://[::1]")
+            || lower.contains("169.254.");
+        if (!https && !loopback)
+            || url.contains('@')
+            || url.contains(char::is_whitespace)
+            || (!allow_loopback_base && private_host)
+        {
+            return Err(Error::Invalid(
+                "AI endpoint URL must be a valid https:// address.".into(),
+            ));
+        }
+    }
+    if edit.provider == AiProvider::OpenAiCompatible && base_url.is_none() {
+        return Err(Error::Invalid(
+            "An OpenAI-compatible provider needs a base URL.".into(),
+        ));
+    }
+
+    let current_has_key: bool =
+        sqlx::query_scalar("SELECT ai_api_key_enc IS NOT NULL FROM organizations WHERE id = $1")
+            .bind(tx.org_id())
+            .fetch_one(tx.conn())
+            .await?;
+
+    let new_key_clean = edit
+        .api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+    let next_enc: Option<Vec<u8>> = if edit.provider == AiProvider::Platform || edit.clear_api_key {
+        None
+    } else if let Some(raw_key) = new_key_clean {
+        if raw_key.len() > 300 {
+            return Err(Error::Invalid("API key is too long.".into()));
+        }
+        Some(crypto::seal(secret, tx.org_id(), "ai_key", &raw_key)?)
+    } else if current_has_key {
+        sqlx::query_scalar("SELECT ai_api_key_enc FROM organizations WHERE id = $1")
+            .bind(tx.org_id())
+            .fetch_one(tx.conn())
+            .await?
+    } else {
+        None
+    };
+
+    if edit.provider != AiProvider::Platform && next_enc.is_none() {
+        return Err(Error::Invalid(
+            "Enter an API key for your studio's AI provider.".into(),
+        ));
+    }
+
+    sqlx::query(
+        "UPDATE organizations
+            SET ai_provider = $2, ai_model = $3, ai_base_url = $4, ai_api_key_enc = $5
+          WHERE id = $1",
+    )
+    .bind(tx.org_id())
+    .bind(edit.provider.as_str())
+    .bind(&model)
+    .bind(&base_url)
+    .bind(next_enc)
+    .execute(tx.conn())
+    .await?;
+
+    crate::audit::record(
+        tx,
+        crate::audit::NewAuditEntry {
+            actor_staff_id: Some(actor.staff_id),
+            action: "messaging.ai_settings_changed".into(),
+            entity: "organization".into(),
+            entity_id: Some(tx.org_id()),
+            detail: serde_json::json!({
+                "provider": edit.provider.as_str(),
+                "model": model,
+            }),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Resolve runtime AI configuration for `bot::answer_with_secret`.
+pub(crate) async fn studio_ai_config(
+    tx: &mut TenantTx,
+    secret: &[u8],
+    platform_ai: Option<&AiConfig>,
+) -> Result<Option<AiConfig>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        ai_provider: String,
+        ai_model: Option<String>,
+        ai_base_url: Option<String>,
+        ai_api_key_enc: Option<Vec<u8>>,
+    }
+    let row = sqlx::query_as::<_, Row>(
+        "SELECT ai_provider, ai_model, ai_base_url, ai_api_key_enc
+           FROM organizations WHERE id = $1",
+    )
+    .bind(tx.org_id())
+    .fetch_one(tx.conn())
+    .await?;
+
+    let provider = AiProvider::parse(&row.ai_provider).unwrap_or(AiProvider::Platform);
+    if provider == AiProvider::Platform {
+        return Ok(platform_ai.cloned());
+    }
+    let Some(enc) = row.ai_api_key_enc else {
+        return Ok(None);
+    };
+    let Ok(key) = crypto::open(secret, tx.org_id(), "ai_key", &enc) else {
+        return Ok(None);
+    };
+    let (default_base, default_model) = match provider {
+        AiProvider::Anthropic | AiProvider::Platform => (DEFAULT_AI_BASE, DEFAULT_AI_MODEL),
+        AiProvider::OpenAi | AiProvider::OpenAiCompatible => {
+            (DEFAULT_OPENAI_BASE, DEFAULT_OPENAI_MODEL)
+        }
+    };
+    let api_base = row.ai_base_url.unwrap_or_else(|| default_base.to_string());
+    let model = row.ai_model.unwrap_or_else(|| default_model.to_string());
+    Ok(Some(AiConfig {
+        provider,
+        api_base,
+        key,
+        model,
+    }))
 }
 
 /// Choose how the bot answers.
 pub async fn set_bot_mode(tx: &mut TenantTx, actor: Actor, edit: SettingsEdit) -> Result<()> {
     actor.require(Capability::ManageMessaging)?;
+    if edit.bot_mode == BotMode::Ai {
+        crate::billing::require_feature(tx, crate::billing::Feature::AiBot).await?;
+    }
     sqlx::query("UPDATE organizations SET bot_mode = $2 WHERE id = $1")
         .bind(tx.org_id())
         .bind(edit.bot_mode)
@@ -379,6 +1141,15 @@ pub async fn studio_for_number(pool: &PgPool, phone_number_id: &str) -> Result<O
 
 /// Store an incoming message. Safe to call twice with the same message.
 pub async fn receive(tx: &mut TenantTx, incoming: &Incoming) -> Result<Received> {
+    receive_incoming(tx, incoming, None).await
+}
+
+/// Store an incoming message and optional inbound Meta media metadata.
+pub async fn receive_incoming(
+    tx: &mut TenantTx,
+    incoming: &Incoming,
+    media: Option<&InboundMedia>,
+) -> Result<Received> {
     let text: String = incoming.text.chars().take(4096).collect();
     let text = if text.trim().is_empty() {
         "(empty message)".to_string()
@@ -402,14 +1173,19 @@ pub async fn receive(tx: &mut TenantTx, incoming: &Incoming) -> Result<Received>
     .fetch_one(tx.conn())
     .await?;
     let inserted = sqlx::query(
-        "INSERT INTO messages (org_id, conversation_id, direction, author, body, status, wa_message_id)
-         VALUES ($1, $2, 'in', 'contact', $3, 'received', $4)
+        "INSERT INTO messages
+            (org_id, conversation_id, direction, author, body, status, wa_message_id,
+             media_id, media_mime, media_filename)
+         VALUES ($1, $2, 'in', 'contact', $3, 'received', $4, $5, $6, $7)
          ON CONFLICT (org_id, wa_message_id) WHERE wa_message_id IS NOT NULL DO NOTHING",
     )
     .bind(tx.org_id())
     .bind(conversation_id)
     .bind(&text)
     .bind(&incoming.wa_message_id)
+    .bind(media.map(|m| m.wa_media_id.as_str()))
+    .bind(media.and_then(|m| m.mime_type.as_deref()))
+    .bind(media.and_then(|m| m.filename.as_deref()))
     .execute(tx.conn())
     .await?
     .rows_affected();
@@ -432,6 +1208,9 @@ pub async fn receive(tx: &mut TenantTx, incoming: &Incoming) -> Result<Received>
 
 /// Whether the bot may answer in this conversation right now.
 pub async fn bot_may_answer(tx: &mut TenantTx, conversation_id: Uuid) -> Result<bool> {
+    if !crate::billing::is_active(tx).await? {
+        return Ok(false);
+    }
     let ok: bool = sqlx::query_scalar(
         "SELECT NOT needs_staff AND coalesce(bot_paused_until <= now(), true)
            FROM conversations WHERE id = $1",
@@ -498,6 +1277,7 @@ struct Outgoing {
     phone: String,
     body: String,
     template: Option<String>,
+    template_language: Option<String>,
     template_params: Option<serde_json::Value>,
     attempts: i16,
 }
@@ -518,12 +1298,33 @@ pub struct Sent {
 /// picked up again, so a message is sent at least once and very rarely
 /// twice, never lost.
 pub async fn send_queued(pool: &PgPool, org_id: Uuid, sender: &MessageSender) -> Result<Sent> {
+    send_queued_with_key(pool, org_id, sender, None).await
+}
+
+/// Same as `send_queued`, additionally decrypting per-studio WABA access tokens
+/// stored via Meta Embedded Signup when `encryption_key` is supplied.
+pub async fn send_queued_with_key(
+    pool: &PgPool,
+    org_id: Uuid,
+    sender: &MessageSender,
+    encryption_key: Option<&[u8]>,
+) -> Result<Sent> {
     let mut tx = TenantTx::begin(pool, org_id).await?;
-    let from: Option<String> =
-        sqlx::query_scalar("SELECT wa_phone_number_id FROM organizations WHERE id = $1")
-            .bind(org_id)
-            .fetch_one(tx.conn())
-            .await?;
+    if !crate::billing::is_active(&mut tx).await? {
+        return Ok(Sent::default());
+    }
+    let (from, studio_token): (Option<String>, Option<String>) = {
+        let from: Option<String> =
+            sqlx::query_scalar("SELECT wa_phone_number_id FROM organizations WHERE id = $1")
+                .bind(org_id)
+                .fetch_one(tx.conn())
+                .await?;
+        let tok = match encryption_key {
+            Some(key) => crate::orgs::decrypted_waba_token(&mut tx, key).await?,
+            None => None,
+        };
+        (from, tok)
+    };
     let batch = sqlx::query_as::<_, Outgoing>(
         "UPDATE messages m
             SET status = 'sending', attempts = attempts + 1, sent_at = now()
@@ -536,7 +1337,7 @@ pub async fn send_queued(pool: &PgPool, org_id: Uuid, sender: &MessageSender) ->
                ORDER BY created_at
                LIMIT 20
                FOR UPDATE SKIP LOCKED)
-         RETURNING m.id, c.phone, m.body, m.template, m.template_params, m.attempts",
+         RETURNING m.id, c.phone, m.body, m.template, m.template_language, m.template_params, m.attempts",
     )
     .fetch_all(tx.conn())
     .await?;
@@ -544,6 +1345,28 @@ pub async fn send_queued(pool: &PgPool, org_id: Uuid, sender: &MessageSender) ->
 
     let mut done = Sent::default();
     for message in batch {
+        // Reserve 1 credit before dispatching so empty wallets never go negative.
+        let mut rtx = TenantTx::begin(pool, org_id).await?;
+        let reserved: Option<i32> = sqlx::query_scalar(
+            "UPDATE message_wallets
+                SET credits_balance = credits_balance - 1, updated_at = now()
+              WHERE org_id = $1 AND credits_balance >= 1
+             RETURNING credits_balance",
+        )
+        .bind(org_id)
+        .fetch_optional(rtx.conn())
+        .await?;
+        if reserved.is_none() {
+            sqlx::query("UPDATE messages SET status = 'failed', error_code = 402 WHERE id = $1")
+                .bind(message.id)
+                .execute(rtx.conn())
+                .await?;
+            rtx.commit().await?;
+            done.failed += 1;
+            continue;
+        }
+        rtx.commit().await?;
+
         let outcome = match (sender, &from) {
             (MessageSender::Test, _) => {
                 // Test mode: nothing leaves the server. The line says
@@ -571,19 +1394,40 @@ pub async fn send_queued(pool: &PgPool, org_id: Uuid, sender: &MessageSender) ->
                 status: 0,
                 code: None,
             }),
-            (MessageSender::Cloud(client), Some(from)) => match &message.template {
-                Some(template) => {
-                    let params: Vec<String> = message
-                        .template_params
-                        .as_ref()
-                        .and_then(|v| serde_json::from_value(v.clone()).ok())
-                        .unwrap_or_default();
-                    client
-                        .send_template(from, &message.phone, template, &params)
-                        .await
+            (MessageSender::Cloud(base_client), Some(from)) => {
+                let client = match studio_token.as_deref() {
+                    Some(tok) => base_client.with_token(tok),
+                    None => base_client.clone(),
+                };
+                match &message.template {
+                    Some(template) => {
+                        let params: Vec<String> = message
+                            .template_params
+                            .as_ref()
+                            .and_then(|v| serde_json::from_value(v.clone()).ok())
+                            .unwrap_or_default();
+                        match message.template_language.as_deref() {
+                            Some(lang) => {
+                                client
+                                    .send_template_lang(
+                                        from,
+                                        &message.phone,
+                                        template,
+                                        lang,
+                                        &params,
+                                    )
+                                    .await
+                            }
+                            None => {
+                                client
+                                    .send_template(from, &message.phone, template, &params)
+                                    .await
+                            }
+                        }
+                    }
+                    None => client.send_text(from, &message.phone, &message.body).await,
                 }
-                None => client.send_text(from, &message.phone, &message.body).await,
-            },
+            }
         };
         let mut tx = TenantTx::begin(pool, org_id).await?;
         match outcome {
@@ -596,10 +1440,31 @@ pub async fn send_queued(pool: &PgPool, org_id: Uuid, sender: &MessageSender) ->
                 .bind(&wa_id)
                 .execute(tx.conn())
                 .await?;
+                let category = if message.template.is_some() {
+                    "utility"
+                } else {
+                    "service"
+                };
+                sqlx::query(
+                    "INSERT INTO wallet_entries (org_id, kind, credits, category, message_id)
+                     VALUES ($1, 'usage', -1, $2, $3)
+                     ON CONFLICT (org_id, message_id) WHERE message_id IS NOT NULL DO NOTHING",
+                )
+                .bind(org_id)
+                .bind(category)
+                .bind(message.id)
+                .execute(tx.conn())
+                .await?;
                 done.sent += 1;
             }
-            // Meta said no: trying again won't change its mind.
+            // Meta said no: refund reserved credit; trying again won't change its mind.
             Err(SendError::Refused { code, .. }) => {
+                sqlx::query(
+                    "UPDATE message_wallets SET credits_balance = credits_balance + 1, updated_at = now() WHERE org_id = $1",
+                )
+                .bind(org_id)
+                .execute(tx.conn())
+                .await?;
                 sqlx::query("UPDATE messages SET status = 'failed', error_code = $2 WHERE id = $1")
                     .bind(message.id)
                     .bind(code.map(|c| c as i32))
@@ -607,8 +1472,14 @@ pub async fn send_queued(pool: &PgPool, org_id: Uuid, sender: &MessageSender) ->
                     .await?;
                 done.failed += 1;
             }
-            // Couldn't reach Meta: back in the queue, a few times.
+            // Couldn't reach Meta: refund reserved credit and back in the queue.
             Err(SendError::Unreachable) => {
+                sqlx::query(
+                    "UPDATE message_wallets SET credits_balance = credits_balance + 1, updated_at = now() WHERE org_id = $1",
+                )
+                .bind(org_id)
+                .execute(tx.conn())
+                .await?;
                 let give_up = message.attempts >= MAX_ATTEMPTS;
                 sqlx::query("UPDATE messages SET status = $2 WHERE id = $1")
                     .bind(message.id)

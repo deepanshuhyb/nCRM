@@ -10,8 +10,10 @@ import { NotAllowed } from "@/components/not-allowed";
 import { TakeOutButton } from "@/components/take-out-button";
 import {
   getMe,
+  getRazorpaySettings,
   getStudent,
   getStudentAttendance,
+  getStudentBreaks,
   getStudentCredits,
   getStudentEnrollments,
   getStudentFees,
@@ -19,13 +21,16 @@ import {
   listBatches,
   listBranches,
   listPlans,
+  listStudentConsents,
+  listStudentProgress,
 } from "@/lib/api-server";
 import { ageFrom, formatDate, formatPercent, formatPhone, formatRupees, scheduleSummary } from "@/lib/format";
 import { ATTENDANCE_LABEL, PAYMENT_METHOD_LABEL, RELATION_LABEL, STATUS_LABEL } from "@/lib/types";
 
 import { AdjustCredits, JoinClassForm, SellPackForm } from "./student-classes";
-import { AddContactForm, EditStudentForm, RemoveContactButton } from "./student-editors";
-import { AddChargeForm, CancelEntry, TakePaymentForm } from "./student-fees";
+import { AddContactForm, ContactActions, EditStudentForm, StudentBreaks } from "./student-editors";
+import { AddChargeForm, CancelEntry, PaymentLinksCard, TakePaymentForm, WaiveEntry } from "./student-fees";
+import { IssueMakeupButton, ParentalConsentCard, StudentProgressPanel } from "./student-phase6";
 
 export const metadata: Metadata = { title: "Student" };
 
@@ -36,7 +41,8 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
   const { id } = await params;
   const canFees = can.has("manage_fees");
   const canAdjust = can.has("adjust_fees");
-  const [student, branches, enrollments, credits, batches, plans, summary, attendance, fees] = await Promise.all([
+  const canManageClasses = can.has("manage_classes");
+  const [student, branches, enrollments, credits, batches, plans, summary, attendance, breaks, consents, progress, fees, rzp] = await Promise.all([
     getStudent(id),
     listBranches(),
     getStudentEnrollments(id),
@@ -45,8 +51,13 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
     listPlans(),
     getSummary(),
     getStudentAttendance(id),
+    getStudentBreaks(id),
+    listStudentConsents(id),
+    listStudentProgress(id),
     canFees ? getStudentFees(id) : null,
+    canFees ? getRazorpaySettings() : null,
   ]);
+  const onBreakNow = breaks.some((b) => b.active_now);
   const short = (iso: string) => formatDate(iso).replace(/ \d{4}$/, "");
   const current = enrollments.filter((e) => e.ended_on === null);
   const past = enrollments.filter((e) => e.ended_on !== null);
@@ -55,6 +66,8 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
   const packs = plans.filter((p) => p.kind !== "monthly" && p.active);
 
   const age = student.date_of_birth ? ageFrom(student.date_of_birth) : null;
+  const isMinor = age !== null && age < 18;
+  const consentNeedsAction = isMinor && student.parental_consent_status !== "verified";
   const branch = branches.find((b) => b.id === student.branch_id);
   const statusClass = student.status === "active" ? "tag tag-good" : student.status === "paused" ? "tag tag-quiet" : "tag tag-attn";
 
@@ -72,7 +85,8 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
         ]
       : []),
     { id: "attendance", label: "Attendance" },
-    { id: "details", label: "Details" },
+    { id: "progress", label: "Progress", badge: progress.length > 0 ? <span className="tag tag-quiet hidden sm:inline-flex">{progress.length}</span> : undefined },
+    { id: "details", label: "Details", badge: consentNeedsAction ? <span className="tag tag-attn">Consent</span> : undefined },
   ];
   const attendanceDots =
     marks.length === 0 ? null : (
@@ -169,7 +183,9 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
               {credits.lots.slice(0, 6).map((l) => (
                 <li key={l.id} className="row flex items-center justify-between gap-3 p-3">
                   <span className="min-w-0">
-                    <span className="block font-semibold">{l.plan_name ?? "Free classes"}</span>
+                    <span className="block font-semibold">
+                      {l.plan_name ?? (l.is_makeup ? "Make-up credit" : "Free classes")}
+                    </span>
                     <span className="muted text-[13px]">
                       {l.plan_name ? `${formatRupees(l.price_paise)}, ` : l.note ? `${l.note}, ` : ""}
                       {l.expired ? `expired ${formatDate(l.expires_on!)}` : l.expires_on ? `use by ${formatDate(l.expires_on)}` : "no expiry"}
@@ -195,6 +211,9 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
             <AdjustCredits studentId={student.id} available={credits.available} />
           ) : null}
         </section>
+      <div className="lg:col-span-5">
+        <StudentBreaks studentId={student.id} today={summary.today} breaks={breaks} left={student.status === "left"} />
+      </div>
     </div>
   );
 
@@ -225,13 +244,14 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
               ) : (
                 <ul className="m-0 flex list-none flex-col gap-1.5 p-0" aria-label="Charges">
                   {fees.charges.slice(0, 12).map((c) => {
-                    const left = c.amount_paise - c.paid_paise;
+                    const left = Math.max(0, c.amount_paise - c.waived_paise - c.paid_paise);
                     return (
                       <li key={c.id} className="row flex flex-wrap items-center justify-between gap-x-3 gap-y-1 p-3">
                         <span className="min-w-0 flex-1">
                           <span className={`block font-semibold ${c.voided_at ? "muted line-through" : ""}`}>{c.description}</span>
                           <span className="muted text-[13px]">
                             {c.voided_at ? `Cancelled: ${c.void_reason}` : `Due ${short(c.due_on)}`}
+                            {!c.voided_at && c.waived_paise > 0 ? ` · Waived ${formatRupees(c.waived_paise)}` : ""}
                           </span>
                         </span>
                         <span className="flex flex-col items-end">
@@ -240,10 +260,13 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
                             <span className="tag tag-good">Paid</span>
                           ) : (
                             <span className={c.overdue ? "tag tag-attn" : "tag tag-quiet"}>
-                              {c.paid_paise > 0 ? `${formatRupees(left)} left` : c.overdue ? "Overdue" : "Not paid"}
+                              {c.paid_paise > 0 || c.waived_paise > 0 ? `${formatRupees(left)} left` : c.overdue ? "Overdue" : "Not paid"}
                             </span>
                           )}
                         </span>
+                        {canAdjust && !c.voided_at && left > 0 ? (
+                          <WaiveEntry id={c.id} label={c.description} maxPaise={left} />
+                        ) : null}
                         {canAdjust && !c.voided_at ? <CancelEntry kind="charge" id={c.id} label={c.description} /> : null}
                       </li>
                     );
@@ -275,7 +298,20 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
               ) : null}
             </div>
             <div className="min-w-0 flex-[2_1_320px]">
-              <TakePaymentForm studentId={student.id} duePaise={fees.due_paise} today={summary.today} />
+              <TakePaymentForm
+                studentId={student.id}
+                duePaise={fees.due_paise}
+                today={summary.today}
+                studentName={student.name}
+                studioName={me.studio!.org_name}
+                primaryPhone={student.contacts.find((c) => c.is_primary)?.phone ?? student.contacts[0]?.phone ?? null}
+              />
+              <PaymentLinksCard
+                studentId={student.id}
+                duePaise={fees.due_paise}
+                configured={rzp?.configured ?? false}
+                links={fees.payment_links ?? []}
+              />
             </div>
           </div>
         </section>
@@ -303,7 +339,7 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
           </p>
           <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
             {attendance.recent.slice(0, 10).map((m, i) => (
-              <li key={`${m.on_date}-${m.batch_name}-${i}`} className="row flex items-center justify-between gap-3 px-3.5 py-2.5">
+              <li key={m.id || `${m.on_date}-${m.batch_name}-${i}`} className="row flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
                 <span className="min-w-0">
                   <span className="block truncate font-semibold">{m.batch_name}</span>
                   <span className="caption">
@@ -311,7 +347,13 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
                     {m.drop_in ? " · drop-in" : ""}
                   </span>
                 </span>
-                <span className={m.status === "absent" ? "tag tag-attn" : m.status === "excused" ? "tag tag-quiet" : "tag tag-good"}>{ATTENDANCE_LABEL[m.status]}</span>
+                <span className="flex flex-wrap items-center gap-2">
+                  {m.status === "excused" && m.has_makeup ? <span className="tag tag-good">Make-up issued</span> : null}
+                  {m.status === "excused" && !m.has_makeup && canManageClasses ? (
+                    <IssueMakeupButton studentId={student.id} attendanceId={m.id} />
+                  ) : null}
+                  <span className={m.status === "absent" ? "tag tag-attn" : m.status === "excused" ? "tag tag-quiet" : "tag tag-good"}>{ATTENDANCE_LABEL[m.status]}</span>
+                </span>
               </li>
             ))}
           </ul>
@@ -341,7 +383,12 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
                       {c.student_count > 1 ? `, also for ${c.student_count - 1} other student${c.student_count > 2 ? "s" : ""}` : ""}
                     </span>
                   </span>
-                  <RemoveContactButton studentId={student.id} contactId={c.contact_id} name={c.name} />
+                  <ContactActions
+                    studentId={student.id}
+                    contactId={c.contact_id}
+                    name={c.name}
+                    studentCount={c.student_count}
+                  />
                 </li>
               ))}
             </ul>
@@ -349,6 +396,13 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
           {student.contacts.length < 4 ? <AddContactForm studentId={student.id} /> : null}
         </section>
       <div className="flex flex-col gap-[18px]">
+        <ParentalConsentCard
+          studentId={student.id}
+          isMinor={isMinor}
+          status={student.parental_consent_status}
+          contacts={student.contacts}
+          consents={consents}
+        />
         {student.notes ? (
           <section aria-label="Notes" className="panel p-5 sm:p-6">
             <h2 className="h-card mb-2">Notes</h2>
@@ -365,12 +419,22 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
           notes: student.notes,
           joined_on: student.joined_on,
           entered_on: student.entered_on,
+          version: student.version,
         }}
         today={summary.today}
         branches={branches.map((b) => ({ id: b.id, name: b.name }))}
       />
       </div>
     </div>
+  );
+
+  const progressPanel = (
+    <StudentProgressPanel
+      studentId={student.id}
+      enrollments={enrollments}
+      items={progress}
+      today={summary.today}
+    />
   );
 
   return (
@@ -390,6 +454,7 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
         }
       >
         <span className={statusClass}>{STATUS_LABEL[student.status]}</span>
+        {onBreakNow ? <span className="tag tag-quiet">On break</span> : null}
       </PageHeader>
 
       <div className={`grid gap-2.5 sm:gap-[18px] ${fees ? "grid-cols-3" : "grid-cols-2"}`}>
@@ -414,7 +479,34 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
         />
       </div>
 
-      <Tabs label={`${student.name}'s record`} tabs={tabs} panels={[classesPanel, ...(fees ? [feesPanel] : []), attendancePanel, detailsPanel]} />
+      {student.status === "active" && (current.length === 0 || student.contacts.length === 0) ? (
+        <div className="panel flex flex-wrap items-center justify-between gap-3 p-4 text-sm">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="tag tag-quiet">Next</span>
+            <span className="font-semibold">
+              {current.length === 0 && student.contacts.length === 0
+                ? "Add a contact number in Details and put them in a class below."
+                : current.length === 0
+                  ? "Put them in a class in the Classes tab below."
+                  : "Add a parent or student WhatsApp number under Details."}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {current.length === 0 ? (
+              <a href="#classes-title" className="btn btn-primary min-h-[40px] text-sm">
+                Enroll in a class
+              </a>
+            ) : null}
+            {student.contacts.length === 0 ? (
+              <a href="#details" className="btn btn-ghost min-h-[40px] text-sm">
+                Add contact
+              </a>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      <Tabs label={`${student.name}'s record`} tabs={tabs} panels={[classesPanel, ...(fees ? [feesPanel] : []), attendancePanel, progressPanel, detailsPanel]} />
     </Page>
   );
 }

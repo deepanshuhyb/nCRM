@@ -15,8 +15,9 @@ import { AddToClass } from "./roster-editors";
 
 export const metadata: Metadata = { title: "Class" };
 
-export default async function ClassPage({ params }: PageProps<"/classes/[id]">) {
-  const { id } = await params;
+export default async function ClassPage({ params, searchParams }: PageProps<"/classes/[id]">) {
+  const [{ id }, sp] = await Promise.all([params, searchParams]);
+  const justCreated = sp.created === "1";
   const [me, batch, summary, history] = await Promise.all([getMe(), getBatch(id), getSummary(), getClassHistory(id)]);
   const studio = me.studio!;
   const can = new Set(studio.capabilities);
@@ -43,8 +44,34 @@ export default async function ClassPage({ params }: PageProps<"/classes/[id]">) 
   return (
     <Page>
       <Link href="/classes" className="back-link self-start">
-        Timetable
+        Weekly timetable
       </Link>
+
+      {justCreated ? (
+        <section aria-live="polite" className="panel flex flex-wrap items-center justify-between gap-3 p-4 sm:px-6">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="tag tag-good">Scheduled</span>
+              <span className="font-semibold">Class added to this week&apos;s timetable.</span>
+            </div>
+            <p className="soft m-0 mt-1 text-sm">
+              {manageStudents && batch.active && !full
+                ? "Add students to the roster below, or jump back to view the full weekly schedule."
+                : "View it alongside other classes on the weekly timetable."}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Link href="/classes" className="btn btn-primary min-h-[40px] text-sm">
+              View on weekly timetable
+            </Link>
+            {manageStudents && batch.active && !full ? (
+              <a href="#roster-title" className="btn btn-ghost min-h-[40px] text-sm">
+                Add students below
+              </a>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
 
       <div className="flex flex-wrap items-start gap-[18px]">
         <section aria-labelledby="class-name" className="panel min-w-0 flex-[3_1_420px] p-6 sm:p-8">
@@ -206,9 +233,11 @@ export default async function ClassPage({ params }: PageProps<"/classes/[id]">) 
                 room_id: batch.room_id,
                 instructor_id: batch.instructor_id,
                 capacity: batch.capacity,
+                drop_in_capacity: batch.drop_in_capacity,
                 starts_on: batch.starts_on,
                 ends_on: batch.ends_on,
                 active: batch.active,
+                version: batch.version,
                 slots: batch.slots,
                 enrolled: batch.enrolled,
               }}

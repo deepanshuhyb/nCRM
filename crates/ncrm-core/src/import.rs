@@ -35,6 +35,8 @@ use uuid::Uuid;
 use crate::access::{Actor, Capability};
 use crate::audit::{self, NewAuditEntry};
 use crate::db::TenantTx;
+use crate::enrollments::{self, NewEnrollment};
+use crate::plans::PlanKind;
 use crate::students::{self, NewContact, NewStudent, Relation};
 use crate::{phone, Error, Result};
 
@@ -282,6 +284,8 @@ enum Field {
     Name,
     DateOfBirth,
     Branch,
+    Class,
+    Plan,
     JoinedOn,
     Notes,
     Phone,
@@ -299,6 +303,8 @@ impl Field {
             Field::Name => "Name",
             Field::DateOfBirth => "Date of birth",
             Field::Branch => "Branch",
+            Field::Class => "Class",
+            Field::Plan => "Plan",
             Field::JoinedOn => "Joined on",
             Field::Notes => "Notes",
             Field::Phone => "Phone",
@@ -342,6 +348,21 @@ const TITLES: &[(Field, &[&str])] = &[
     (
         Field::Branch,
         &["branch", "centre", "center", "location", "branch name"],
+    ),
+    (
+        Field::Class,
+        &["class", "class name", "batch", "batch name"],
+    ),
+    (
+        Field::Plan,
+        &[
+            "plan",
+            "plan name",
+            "fee plan",
+            "price plan",
+            "monthly plan",
+            "pricing",
+        ],
     ),
     (
         Field::JoinedOn,
@@ -692,6 +713,8 @@ pub struct PreviewRow {
     /// Anything worth knowing: what was left out or changed, and why.
     pub notes: Vec<String>,
     pub branch_name: Option<String>,
+    pub class_name: Option<String>,
+    pub plan_name: Option<String>,
     pub joined_on: Date,
     pub date_of_birth: Option<Date>,
     pub contacts: Vec<PreviewContact>,
@@ -715,13 +738,35 @@ pub struct Preview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImportResult {
     pub added: usize,
+    pub enrolled: usize,
     pub skipped: usize,
 }
 
 struct Planned {
     preview: PreviewRow,
     branch_id: Option<Uuid>,
+    batch_id: Option<Uuid>,
+    plan_id: Option<Uuid>,
     notes_field: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct BatchChoice {
+    id: Uuid,
+    branch_id: Uuid,
+    name: String,
+    capacity: Option<i32>,
+    active: bool,
+    ends_on: Option<Date>,
+    enrolled: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct PlanChoice {
+    id: Uuid,
+    name: String,
+    kind: PlanKind,
+    active: bool,
 }
 
 /// What would happen to every row. Writes nothing.
@@ -747,8 +792,14 @@ pub async fn commit(
     // Two imports at once would each think the other's students are new.
     tx.lock_studio("import").await?;
     let (preview, planned) = plan(tx, sheet, options).await?;
+    let incoming = planned
+        .iter()
+        .filter(|p| p.preview.outcome == Outcome::Ready)
+        .count() as i64;
+    crate::billing::enforce_student_quota(tx, incoming).await?;
 
     let mut added = 0;
+    let mut enrolled = 0;
     for p in planned
         .into_iter()
         .filter(|p| p.preview.outcome == Outcome::Ready)
@@ -765,7 +816,7 @@ pub async fn commit(
                 is_primary: i == 0,
             })
             .collect();
-        students::create_via(
+        let student_id = students::create_via(
             tx,
             actor,
             NewStudent {
@@ -779,6 +830,20 @@ pub async fn commit(
             "import",
         )
         .await?;
+        if let Some(batch_id) = p.batch_id {
+            enrollments::enroll(
+                tx,
+                actor,
+                student_id,
+                NewEnrollment {
+                    batch_id,
+                    plan_id: p.plan_id,
+                    starts_on: None,
+                },
+            )
+            .await?;
+            enrolled += 1;
+        }
         added += 1;
     }
 
@@ -790,11 +855,20 @@ pub async fn commit(
             action: "students.imported".into(),
             entity: "student".into(),
             entity_id: None,
-            detail: json!({ "rows": preview.total, "added": added, "skipped": skipped }),
+            detail: json!({
+                "rows": preview.total,
+                "added": added,
+                "enrolled": enrolled,
+                "skipped": skipped,
+            }),
         },
     )
     .await?;
-    Ok(ImportResult { added, skipped })
+    Ok(ImportResult {
+        added,
+        enrolled,
+        skipped,
+    })
 }
 
 async fn plan(
@@ -814,6 +888,21 @@ async fn plan(
         sqlx::query_as("SELECT id, name, active FROM branches")
             .fetch_all(tx.conn())
             .await?;
+    let batches: Vec<BatchChoice> = sqlx::query_as(
+        "SELECT b.id, b.branch_id, b.name, b.capacity, b.active, b.ends_on,
+                (SELECT count(*) FROM enrollments e
+                  WHERE e.org_id = b.org_id AND e.batch_id = b.id AND e.ended_on IS NULL) AS enrolled
+           FROM batches b",
+    )
+    .fetch_all(tx.conn())
+    .await?;
+    let plans: Vec<PlanChoice> = sqlx::query_as("SELECT id, name, kind, active FROM plans")
+        .fetch_all(tx.conn())
+        .await?;
+    let mut remaining_spots: HashMap<Uuid, i64> = batches
+        .iter()
+        .filter_map(|b| b.capacity.map(|c| (b.id, i64::from(c) - b.enrolled)))
+        .collect();
     let default_branch = match options.branch_id {
         None => None,
         Some(id) => match branches.iter().find(|(b, _, _)| *b == id) {
@@ -1007,6 +1096,8 @@ async fn plan(
         let key = name.to_lowercase();
         let first_phone = contacts.first().map(|c| c.phone.clone());
         let mut outcome = Outcome::Ready;
+        let mut resolved_batch: Option<(Uuid, String)> = None;
+        let mut resolved_plan: Option<(Uuid, String)> = None;
         if name.is_empty() {
             outcome = Outcome::CannotImport;
             notes.insert(0, "There's no name in this row.".into());
@@ -1024,24 +1115,137 @@ async fn plan(
             outcome = Outcome::AlreadyHere;
             notes.insert(0, format!("{name} is already in your students."));
         } else {
-            if known_names.contains(&key) {
+            let class_cell = get(Field::Class).shown();
+            let class_trimmed = class_cell.trim();
+            let plan_cell = get(Field::Plan).shown();
+            let plan_trimmed = plan_cell.trim();
+
+            if !class_trimmed.is_empty() {
+                let wanted_class = class_trimmed.to_lowercase();
+                let name_matches: Vec<&BatchChoice> = batches
+                    .iter()
+                    .filter(|b| b.name.trim().to_lowercase() == wanted_class)
+                    .collect();
+                let is_open = |b: &&BatchChoice| b.active && b.ends_on.is_none_or(|e| e >= today);
+
+                let picked = match &branch {
+                    Some((bid, bname)) => {
+                        let in_branch: Vec<&BatchChoice> = name_matches
+                            .iter()
+                            .copied()
+                            .filter(|b| b.branch_id == *bid && is_open(b))
+                            .collect();
+                        match in_branch.as_slice() {
+                            [one] => Ok(*one),
+                            [] if name_matches.iter().any(|b| b.branch_id == *bid) => {
+                                Err(format!("{class_trimmed} is archived or has finished."))
+                            }
+                            [] if name_matches.iter().any(is_open) => Err(format!(
+                                "There's no active class called \"{class_trimmed}\" at {bname}."
+                            )),
+                            [] => Err(format!("There's no class called \"{class_trimmed}\".")),
+                            _ => Err(format!(
+                                "More than one active class is called \"{class_trimmed}\" at {bname}."
+                            )),
+                        }
+                    }
+                    None => {
+                        let open: Vec<&BatchChoice> =
+                            name_matches.iter().copied().filter(is_open).collect();
+                        match open.as_slice() {
+                            [one] => Ok(*one),
+                            [] if !name_matches.is_empty() => {
+                                Err(format!("{class_trimmed} is archived or has finished."))
+                            }
+                            [] => Err(format!("There's no class called \"{class_trimmed}\".")),
+                            _ => Err(format!(
+                                "More than one branch has a class called \"{class_trimmed}\". Fill in the Branch column too."
+                            )),
+                        }
+                    }
+                };
+
+                match picked {
+                    Err(msg) => {
+                        outcome = Outcome::CannotImport;
+                        notes.insert(0, msg);
+                    }
+                    Ok(batch) => {
+                        if remaining_spots
+                            .get(&batch.id)
+                            .is_some_and(|&left| left <= 0)
+                        {
+                            outcome = Outcome::CannotImport;
+                            notes.insert(0, format!("{} has no places left.", batch.name));
+                        } else {
+                            resolved_batch = Some((batch.id, batch.name.clone()));
+                            if !plan_trimmed.is_empty() {
+                                let wanted_plan = plan_trimmed.to_lowercase();
+                                match plans
+                                    .iter()
+                                    .find(|p| p.name.trim().to_lowercase() == wanted_plan)
+                                {
+                                    None => {
+                                        outcome = Outcome::CannotImport;
+                                        notes.insert(
+                                            0,
+                                            format!("There's no plan called \"{plan_trimmed}\"."),
+                                        );
+                                    }
+                                    Some(p) if !p.active => {
+                                        outcome = Outcome::CannotImport;
+                                        notes.insert(
+                                            0,
+                                            format!("\"{}\" is no longer offered.", p.name),
+                                        );
+                                    }
+                                    Some(p) if p.kind != PlanKind::Monthly => {
+                                        outcome = Outcome::CannotImport;
+                                        notes.insert(
+                                            0,
+                                            format!(
+                                                "\"{}\" is not a monthly plan. Leave Plan blank for class credits.",
+                                                p.name
+                                            ),
+                                        );
+                                    }
+                                    Some(p) => resolved_plan = Some((p.id, p.name.clone())),
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if !plan_trimmed.is_empty() {
                 notes.push(format!(
-                    "Another student called {name} is already here, with a different number."
+                    "No Class was given, so the Plan \"{plan_trimmed}\" wasn't used."
                 ));
             }
-            if contacts.is_empty() {
-                notes.push("No phone number, so reminders can't reach anyone yet.".into());
-            }
-            for c in &contacts {
-                if let Some(owner) = phone_owner.get(&c.phone) {
-                    if owner.to_lowercase() != key {
-                        notes.push(format!("Shares a contact with {owner}."));
+
+            if outcome == Outcome::Ready {
+                if known_names.contains(&key) {
+                    notes.push(format!(
+                        "Another student called {name} is already here, with a different number."
+                    ));
+                }
+                if contacts.is_empty() {
+                    notes.push("No phone number, so reminders can't reach anyone yet.".into());
+                }
+                for c in &contacts {
+                    if let Some(owner) = phone_owner.get(&c.phone) {
+                        if owner.to_lowercase() != key {
+                            notes.push(format!("Shares a contact with {owner}."));
+                        }
                     }
                 }
             }
         }
         if outcome == Outcome::Ready {
             seen_in_file.insert((key.clone(), first_phone.clone()), *row_number);
+            if let Some((batch_id, _)) = &resolved_batch {
+                if let Some(left) = remaining_spots.get_mut(batch_id) {
+                    *left -= 1;
+                }
+            }
             // Later rows in this file see this one as known too, so a
             // sibling row shares the contact and a repeat is caught.
             for c in &contacts {
@@ -1049,6 +1253,8 @@ async fn plan(
             }
         }
 
+        let class_name = resolved_batch.as_ref().map(|(_, n)| n.clone());
+        let plan_name = resolved_plan.as_ref().map(|(_, n)| n.clone());
         planned.push(Planned {
             preview: PreviewRow {
                 row: *row_number,
@@ -1056,11 +1262,15 @@ async fn plan(
                 outcome,
                 notes,
                 branch_name: branch.as_ref().map(|(_, n)| n.clone()),
+                class_name,
+                plan_name,
                 joined_on,
                 date_of_birth,
                 contacts,
             },
             branch_id: branch.map(|(id, _)| id),
+            batch_id: resolved_batch.map(|(id, _)| id),
+            plan_id: resolved_plan.map(|(id, _)| id),
             notes_field,
         });
     }

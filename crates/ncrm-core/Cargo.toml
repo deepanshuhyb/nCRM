@@ -10,8 +10,10 @@ base64 = "0.23.1"
 calamine = "0.38.0"
 csv = "1.4.0"
 hmac = "0.13.0"
+lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-rustls", "ring", "webpki-roots", "builder", "smtp-transport"] }
 rand = "0.10.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+ring = "0.17"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"

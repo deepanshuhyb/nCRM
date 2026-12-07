@@ -4,10 +4,15 @@ use anyhow::{bail, Context};
 use axum::http::HeaderName;
 use ncrm_api::security::SecurityConfig;
 use ncrm_api::{router, AppState};
-use ncrm_core::auth::{AuthConfig, CodeSender};
+use ncrm_core::auth::{AuthConfig, CodeSender, TempTestAccountConfig};
+use ncrm_core::billing::PlatformBillingConfig;
 use ncrm_core::bot::{Ai, AiConfig};
 use ncrm_core::db;
-use ncrm_core::whatsapp::{MessageSender, WebhookConfig, WhatsApp, WhatsAppConfig};
+use ncrm_core::email::{EmailClient, EmailConfig, EmailSender};
+use ncrm_core::google_auth::GoogleOAuthConfig;
+use ncrm_core::whatsapp::{
+    MessageSender, MetaOAuthConfig, WebhookConfig, WhatsApp, WhatsAppConfig,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -17,6 +22,7 @@ async fn main() -> anyhow::Result<()> {
     let bind_addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
     let run_migrations = env_flag("RUN_MIGRATIONS", false);
     let cookie_secure = env_flag("COOKIE_SECURE", true);
+    let allow_self_serve_signup = env_flag("ALLOW_SELF_SERVE_SIGNUP", true);
 
     let secret = std::env::var("AUTH_SECRET")
         .context("AUTH_SECRET is not set (generate one with: openssl rand -base64 48)")?;
@@ -38,6 +44,14 @@ async fn main() -> anyhow::Result<()> {
     };
     let webhook = WebhookConfig::from_vars(|name| std::env::var(name).ok())
         .map_err(|why| anyhow::anyhow!("WhatsApp webhook settings: {why}"))?;
+    let meta_oauth = MetaOAuthConfig::from_vars(|name| std::env::var(name).ok())
+        .map_err(|why| anyhow::anyhow!("Meta OAuth settings: {why}"))?;
+    let google_oauth = GoogleOAuthConfig::from_vars(|name| std::env::var(name).ok())
+        .map_err(|why| anyhow::anyhow!("Google OAuth settings: {why}"))?;
+    let temp_test_account = TempTestAccountConfig::from_vars(|name| std::env::var(name).ok())
+        .map_err(|why| anyhow::anyhow!("Temporary test account settings: {why}"))?;
+    let platform_billing = PlatformBillingConfig::from_vars(|name| std::env::var(name).ok())
+        .map_err(|why| anyhow::anyhow!("Billing provider settings: {why}"))?;
     if webhook.is_none() {
         tracing::warn!("WHATSAPP_VERIFY_TOKEN and WHATSAPP_APP_SECRET are not set: incoming WhatsApp messages are refused");
     }
@@ -61,6 +75,20 @@ async fn main() -> anyhow::Result<()> {
         },
         Ok(other) => bail!("unknown CODE_SENDER {other:?}; use \"log\" or \"whatsapp\""),
     };
+    let email_cfg = EmailConfig::from_vars(|name| std::env::var(name).ok())
+        .map_err(|why| anyhow::anyhow!("Email settings: {why}"))?;
+    let email_sender = match &email_cfg {
+        Some(cfg) => {
+            tracing::info!(?cfg, "transactional email enabled");
+            EmailSender::Live(EmailClient::new(cfg.clone()))
+        }
+        None => {
+            tracing::warn!(
+                "EMAIL_PROVIDER is not configured: verification and reset emails run in log mode"
+            );
+            EmailSender::Log
+        }
+    };
 
     let pool = db::connect(&database_url, 10)
         .await
@@ -68,6 +96,12 @@ async fn main() -> anyhow::Result<()> {
     if run_migrations {
         db::migrate(&pool).await.context("migrations failed")?;
         tracing::info!("migrations applied");
+    }
+    if let Some(ref temp_cfg) = temp_test_account {
+        tracing::warn!("ENABLE_TEMP_TEST_ACCOUNT is enabled: temporary test credentials are active; disable and remove before production");
+        ncrm_core::auth::ensure_temp_test_account(&pool, temp_cfg)
+            .await
+            .context("could not provision temporary test account")?;
     }
 
     let mut security = SecurityConfig {
@@ -94,10 +128,19 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let mut state = AppState::with_security(pool, auth, sender, security);
+    state.email_sender = email_sender;
     state.cookie_secure = cookie_secure;
+    state.allow_self_serve_signup = allow_self_serve_signup;
     state.messages = messages;
     state.webhook = webhook.map(std::sync::Arc::new);
+    state.meta_oauth = meta_oauth;
+    state.google_oauth = google_oauth;
+    state.platform_billing = platform_billing;
     state.ai = ai.map(Ai::new);
+    state.billing_webhook_secret = std::env::var("BILLING_WEBHOOK_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 16);
     if !cookie_secure {
         tracing::warn!("COOKIE_SECURE is off; only do this for local development over http");
     }

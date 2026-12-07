@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 
+import { ClientEmailText } from "@/components/auth-fields";
 import { NotAllowed } from "@/components/not-allowed";
 import { Page } from "@/components/ui";
 import { getMe, listBranches, listStaff } from "@/lib/api-server";
@@ -43,7 +44,14 @@ export default async function TeamPage() {
                       {t.name} {isMe ? <span className="muted font-normal">(you)</span> : null}
                     </h2>
                     <p className="muted m-0 text-[13px]">
-                      {formatPhone(t.phone)}, {t.branch_id ? branchName.get(t.branch_id) ?? "Unknown branch" : "All branches"}
+                      {formatPhone(t.phone)}
+                      {t.email ? (
+                        <>
+                          {" · "}
+                          <ClientEmailText email={t.email} />
+                        </>
+                      ) : null}
+                      , {t.branch_id ? branchName.get(t.branch_id) ?? "Unknown branch" : "All branches"}
                     </p>
                   </div>
                   <span className="flex flex-wrap gap-2">
@@ -53,7 +61,7 @@ export default async function TeamPage() {
                 </div>
                 {locked ? null : (
                   <EditMember
-                    member={{ id: t.id, name: t.name, phone: t.phone, role: t.role, branch_id: t.branch_id, active: t.active }}
+                    member={{ id: t.id, name: t.name, phone: t.phone, email: t.email ?? null, role: t.role, branch_id: t.branch_id, active: t.active }}
                     branches={branchOptions}
                     canGrantOwner={isOwner}
                   />

@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 
 import { ApiError, apiSend } from "@/lib/api-client";
+import { isValidEmailInput, normalizeEmailInput } from "@/lib/auth-validation";
 import { ROLE_LABEL, type Role } from "@/lib/types";
 
 type BranchOption = { id: string; name: string };
@@ -13,7 +14,9 @@ function roleOptions(canGrantOwner: boolean): Role[] {
 }
 
 function message(err: unknown) {
-  if (err instanceof ApiError && err.code === "conflict") return "Someone on the team already has that number.";
+  if (err instanceof ApiError && err.code === "conflict") {
+    return err.message || "Someone on the team already has that phone number or email.";
+  }
   return err instanceof ApiError ? err.message : "Something went wrong. Try again.";
 }
 
@@ -69,6 +72,7 @@ export function HireForm({ branches, canGrantOwner }: { branches: BranchOption[]
   const router = useRouter();
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
+  const [email, setEmail] = useState("");
   const [role, setRole] = useState<Role>("instructor");
   const [branchId, setBranchId] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -79,13 +83,36 @@ export function HireForm({ branches, canGrantOwner }: { branches: BranchOption[]
     e.preventDefault();
     setError(null);
     setSaved(null);
-    if (!name.trim() || !phone.trim()) return setError("Add a name and a number.");
+    if (!name.trim()) {
+      document.getElementById("hire-name")?.focus();
+      return setError("Add a name.");
+    }
+    if (!phone.trim()) {
+      document.getElementById("hire-phone")?.focus();
+      return setError("Add a WhatsApp number.");
+    }
+    const cleanedEmail = normalizeEmailInput(email);
+    if (cleanedEmail && !isValidEmailInput(cleanedEmail)) {
+      document.getElementById("hire-email")?.focus();
+      return setError("Enter a valid email address.");
+    }
     setBusy(true);
     try {
-      await apiSend("POST", "/staff", { name: name.trim(), phone, role, branch_id: branchId || null });
-      setSaved(`${name.trim()} added. They can sign in with their number now.`);
+      await apiSend("POST", "/staff", {
+        name: name.trim(),
+        phone,
+        ...(cleanedEmail ? { email: cleanedEmail } : {}),
+        role,
+        branch_id: branchId || null,
+      });
+      setSaved(
+        cleanedEmail
+          ? `${name.trim()} added. A password setup link was emailed to ${cleanedEmail}.`
+          : `${name.trim()} added. They can sign in with their number now.`,
+      );
       setName("");
       setPhone("");
+      setEmail("");
       router.refresh();
     } catch (err) {
       setError(message(err));
@@ -111,6 +138,21 @@ export function HireForm({ branches, canGrantOwner }: { branches: BranchOption[]
         </label>
         <input id="hire-phone" className="field" type="tel" inputMode="tel" value={phone} maxLength={20} placeholder="98765 43210" onChange={(e) => setPhone(e.target.value)} autoComplete="off" />
       </div>
+      <div>
+        <label htmlFor="hire-email" className="field-label">
+          Work email (optional)
+        </label>
+        <input
+          id="hire-email"
+          className="field"
+          type="email"
+          value={email}
+          maxLength={254}
+          placeholder="teacher@studio.com"
+          onChange={(e) => setEmail(e.target.value)}
+          autoComplete="off"
+        />
+      </div>
       <RoleAndBranch idPrefix="hire" role={role} branchId={branchId} onRole={setRole} onBranch={setBranchId} branches={branches} canGrantOwner={canGrantOwner} />
       <p role="alert" className="field-error m-0 min-h-[1.2em]">
         {error}
@@ -125,21 +167,31 @@ export function HireForm({ branches, canGrantOwner }: { branches: BranchOption[]
   );
 }
 
-type Member = { id: string; name: string; phone: string; role: Role; branch_id: string | null; active: boolean };
+type Member = { id: string; name: string; phone: string; email: string | null; role: Role; branch_id: string | null; active: boolean };
 
 export function EditMember({ member, branches, canGrantOwner }: { member: Member; branches: BranchOption[]; canGrantOwner: boolean }) {
   const router = useRouter();
-  const [form, setForm] = useState({ ...member, branch_id: member.branch_id ?? "" });
+  const [form, setForm] = useState({
+    ...member,
+    email: member.email ?? "",
+    branch_id: member.branch_id ?? "",
+  });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   async function save(next: typeof form) {
+    const cleanedEmail = normalizeEmailInput(next.email);
+    if (cleanedEmail && !isValidEmailInput(cleanedEmail)) {
+      setError("Enter a valid email address.");
+      return;
+    }
     setError(null);
     setBusy(true);
     try {
       await apiSend("PUT", `/staff/${member.id}`, {
         name: next.name.trim(),
         phone: next.phone,
+        ...(cleanedEmail || member.email ? { email: cleanedEmail } : {}),
         role: next.role,
         branch_id: next.branch_id || null,
         active: next.active,
@@ -173,6 +225,20 @@ export function EditMember({ member, branches, canGrantOwner }: { member: Member
               Number
             </label>
             <input id={`m-${member.id}-phone`} className="field" type="tel" value={form.phone} maxLength={20} onChange={(e) => setForm({ ...form, phone: e.target.value })} />
+          </div>
+          <div className="min-w-[200px] flex-1">
+            <label htmlFor={`m-${member.id}-email`} className="field-label">
+              Email
+            </label>
+            <input
+              id={`m-${member.id}-email`}
+              className="field"
+              type="email"
+              maxLength={254}
+              placeholder="teacher@studio.com"
+              value={form.email}
+              onChange={(e) => setForm({ ...form, email: e.target.value })}
+            />
           </div>
         </div>
         <RoleAndBranch

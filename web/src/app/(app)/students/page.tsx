@@ -4,7 +4,7 @@ import Link from "next/link";
 import { NotAllowed } from "@/components/not-allowed";
 import { TravelLink, Travels } from "@/components/travel";
 import { Page } from "@/components/ui";
-import { getMe, listStudents } from "@/lib/api-server";
+import { getMe, listBranches, listStudents } from "@/lib/api-server";
 import { formatPhone } from "@/lib/format";
 import { STATUS_LABEL, type StudentStatus } from "@/lib/types";
 
@@ -25,19 +25,28 @@ export default async function StudentsPage({ searchParams }: PageProps<"/student
   const q = typeof params.q === "string" ? params.q.trim().slice(0, 80) : "";
   const rawStatus = typeof params.status === "string" ? params.status : "active";
   const status = FILTERS.some((f) => f.value === rawStatus) ? (rawStatus as StudentStatus | "all") : "active";
+  const branchParam = typeof params.branch === "string" ? params.branch : undefined;
   const pageNo = Math.max(1, Math.min(2000, Number.parseInt(String(params.page ?? "1"), 10) || 1));
+
+  const branches = await listBranches();
+  const branch = branches.find((b) => b.id === branchParam);
+  const branchId = branch?.id;
 
   const page = await listStudents({
     q: q || undefined,
     status: status === "all" ? undefined : status,
+    branchId,
     offset: (pageNo - 1) * 50,
   });
   const lastPage = Math.max(1, Math.ceil(page.total / page.limit));
 
-  const href = (next: { status?: string; page?: number }) => {
+  const href = (next: { q?: string; status?: string; branch?: string | null; page?: number }) => {
     const sp = new URLSearchParams();
-    if (q) sp.set("q", q);
+    const nextQ = next.q !== undefined ? next.q : q;
+    if (nextQ) sp.set("q", nextQ);
     sp.set("status", next.status ?? status);
+    const nextBranch = next.branch === undefined ? branchId : next.branch;
+    if (nextBranch) sp.set("branch", nextBranch);
     if (next.page && next.page > 1) sp.set("page", String(next.page));
     return `/students?${sp.toString()}`;
   };
@@ -81,18 +90,39 @@ export default async function StudentsPage({ searchParams }: PageProps<"/student
             autoComplete="off"
           />
           <input type="hidden" name="status" value={status} />
+          {branchId ? <input type="hidden" name="branch" value={branchId} /> : null}
           <button type="submit" className="btn btn-dark">
             Search
           </button>
+          {q ? (
+            <Link href={href({ q: "", page: 1 })} className="btn btn-ghost">
+              Clear
+            </Link>
+          ) : null}
         </form>
         <nav aria-label="Filter by status" className="segmented">
           {FILTERS.map((f) => (
-            <Link key={f.value} href={href({ status: f.value })} aria-current={f.value === status ? "page" : undefined}>
+            <Link key={f.value} href={href({ status: f.value, page: 1 })} aria-current={f.value === status ? "page" : undefined}>
               {f.label}
             </Link>
           ))}
         </nav>
       </div>
+
+      {branches.length > 1 ? (
+        <nav aria-label="Filter by branch" className="segmented self-start">
+          <Link href={href({ branch: null, page: 1 })} aria-current={!branchId ? "page" : undefined}>
+            All branches
+          </Link>
+          {branches
+            .filter((b) => b.active)
+            .map((b) => (
+              <Link key={b.id} href={href({ branch: b.id, page: 1 })} aria-current={branchId === b.id ? "page" : undefined}>
+                {b.name}
+              </Link>
+            ))}
+        </nav>
+      ) : null}
 
       {page.items.length === 0 ? (
         <section className="panel p-7">

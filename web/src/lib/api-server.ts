@@ -7,35 +7,53 @@ import { notFound, redirect } from "next/navigation";
 import { apiOrigin } from "@/lib/env";
 import type {
   ApiErrorBody,
+  ApiKey,
   AttendanceAlerts,
   BatchDetail,
   BatchSummary,
+  BillingInvoiceDetail,
+  BillingSummary,
   Branch,
   Conversation,
   Credits,
   DayAttendance,
   DueRow,
+  EventDetail,
+  FailedWebhookDelivery,
   FeesReport,
   FeesSummary,
   Me,
   MeetingCount,
+  MessageWallet,
   MessagingSettings,
   MonthStudents,
+  MorningSummarySettings,
   Page,
+  ParentalConsent,
   PaymentsList,
   Plan,
+  RangeReport,
+  RazorpaySettings,
   Receipt,
+  ReminderOverview,
   Room,
   SessionDetail,
   SessionSummary,
   StaffMember,
   StudentAttendance,
+  StudentBreak,
   StudentDetail,
   StudentEnrollment,
   StudentFees,
   StudentListItem,
+  StudentProgress,
+  Studio,
+  StudioEvent,
+  StudioLead,
+  StudioWebhook,
   Summary,
   Thread,
+  WaTemplate,
 } from "@/lib/types";
 
 /**
@@ -98,6 +116,11 @@ export function listBranches(): Promise<Branch[]> {
   return apiGet<Branch[]>("/branches");
 }
 
+/** Current studio settings. */
+export function getStudio(): Promise<Studio> {
+  return apiGet<Studio>("/studio");
+}
+
 /** Home-screen counts. */
 export function getSummary(): Promise<Summary> {
   return apiGet<Summary>("/summary");
@@ -108,15 +131,16 @@ export function listStaff(): Promise<StaffMember[]> {
   return apiGet<StaffMember[]>("/staff");
 }
 
-export type StudentQuery = { q?: string; status?: string; offset?: number };
+export type StudentQuery = { q?: string; status?: string; branchId?: string; offset?: number; limit?: number };
 
 /** A page of students. Values are passed as query parameters, never as path. */
 export function listStudents(query: StudentQuery): Promise<Page<StudentListItem>> {
   const params = new URLSearchParams();
   if (query.q) params.set("q", query.q.slice(0, 80));
   if (query.status) params.set("status", query.status);
+  if (query.branchId && UUID.test(query.branchId)) params.set("branch_id", query.branchId);
   if (query.offset) params.set("offset", String(query.offset));
-  params.set("limit", "50");
+  params.set("limit", String(query.limit ?? 50));
   return apiGet<Page<StudentListItem>>(`/students?${params.toString()}`);
 }
 
@@ -191,13 +215,22 @@ export function getStudentAttendance(id: string): Promise<StudentAttendance> {
   return apiGet<StudentAttendance>(`/students/${checkedId(id)}/attendance`);
 }
 
+/** A student's scheduled breaks. */
+export function getStudentBreaks(id: string): Promise<StudentBreak[]> {
+  return apiGet<StudentBreak[]>(`/students/${checkedId(id)}/breaks`);
+}
+
 // ------------------------------------------------------------------ fees
 
 export const getFeesSummary = (): Promise<FeesSummary> => apiGet<FeesSummary>("/fees/summary");
 
-export function listDues(filters: { branchId?: string; limit?: number; offset?: number } = {}): Promise<Page<DueRow>> {
+export function listDues(
+  filters: { branchId?: string; q?: string; overdueOnly?: boolean; limit?: number; offset?: number } = {},
+): Promise<Page<DueRow>> {
   const params = new URLSearchParams();
-  if (filters.branchId) params.set("branch_id", filters.branchId);
+  if (filters.branchId && UUID.test(filters.branchId)) params.set("branch_id", filters.branchId);
+  if (filters.q) params.set("q", filters.q.slice(0, 80));
+  if (filters.overdueOnly) params.set("overdue_only", "true");
   if (filters.limit) params.set("limit", String(filters.limit));
   if (filters.offset) params.set("offset", String(filters.offset));
   const qs = params.toString();
@@ -216,6 +249,12 @@ export const getReceipt = (paymentId: string): Promise<Receipt> =>
 export const getStudentFees = (studentId: string): Promise<StudentFees> =>
   apiGet<StudentFees>(`/students/${encodeURIComponent(studentId)}/fees`);
 
+export const getRazorpaySettings = (): Promise<RazorpaySettings> =>
+  apiGet<RazorpaySettings>("/fees/razorpay");
+
+export const getFeeReminders = (): Promise<ReminderOverview> =>
+  apiGet<ReminderOverview>("/fees/reminders");
+
 // --------------------------------------------------------------- reports
 
 /** Marks per day across the studio for the last `days` days, oldest first. */
@@ -231,8 +270,91 @@ export const getFeesReport = (): Promise<FeesReport> => apiGet<FeesReport>("/rep
 export const getClassHistory = (batchId: string): Promise<MeetingCount[]> =>
   apiGet<MeetingCount[]>(`/batches/${encodeURIComponent(batchId)}/history`);
 
+export function getRangeReport(query: { from?: string; to?: string } = {}): Promise<RangeReport> {
+  const params = new URLSearchParams();
+  if (query.from && /^\d{4}-\d{2}-\d{2}$/.test(query.from)) params.set("from", query.from);
+  if (query.to && /^\d{4}-\d{2}-\d{2}$/.test(query.to)) params.set("to", query.to);
+  const qs = params.toString();
+  return apiGet<RangeReport>(`/reports/range${qs ? `?${qs}` : ""}`);
+}
+
+export const getMorningSummary = (): Promise<MorningSummarySettings> =>
+  apiGet<MorningSummarySettings>("/reports/morning-summary");
+
 // ---------------------------------------------------------------- WhatsApp
 
 export const listInbox = (): Promise<Conversation[]> => apiGet<Conversation[]>("/inbox");
 export const getThread = (id: string): Promise<Thread> => apiGet<Thread>(`/inbox/${encodeURIComponent(id)}`);
 export const getMessagingSettings = (): Promise<MessagingSettings> => apiGet<MessagingSettings>("/messaging/settings");
+export const listTemplates = (): Promise<WaTemplate[]> => apiGet<WaTemplate[]>("/messaging/templates");
+export const getMessageWallet = (): Promise<MessageWallet> => apiGet<MessageWallet>("/messaging/wallet");
+
+// -------------------------------------------------------- compliance & events
+
+export const listStudentConsents = (id: string): Promise<ParentalConsent[]> =>
+  apiGet<ParentalConsent[]>(`/students/${encodeURIComponent(id)}/consent`);
+
+export const listStudentProgress = (id: string): Promise<StudentProgress[]> =>
+  apiGet<StudentProgress[]>(`/students/${encodeURIComponent(id)}/progress`);
+
+export const listEvents = (): Promise<StudioEvent[]> => apiGet<StudioEvent[]>("/events");
+
+export const getEvent = (id: string): Promise<EventDetail> =>
+  apiGet<EventDetail>(`/events/${encodeURIComponent(id)}`);
+
+// -------------------------------------------------- onboarding, leads, SaaS
+
+export const getBilling = (): Promise<BillingSummary> => apiGet<BillingSummary>("/billing");
+export const getBillingInvoice = (id: string): Promise<BillingInvoiceDetail> =>
+  apiGet<BillingInvoiceDetail>(`/billing/invoices/${encodeURIComponent(id)}`);
+export const listLeads = (): Promise<StudioLead[]> => apiGet<StudioLead[]>("/leads");
+export const listApiKeys = (): Promise<ApiKey[]> => apiGet<ApiKey[]>("/integrations/api-keys");
+export const listWebhooks = (): Promise<StudioWebhook[]> =>
+  apiGet<StudioWebhook[]>("/integrations/webhooks");
+export const listFailedWebhookDeliveries = (): Promise<FailedWebhookDelivery[]> =>
+  apiGet<FailedWebhookDelivery[]>("/integrations/webhooks/failures");
+
+export type PublicStudioInfo = {
+  slug: string;
+  studio_name: string;
+};
+
+/** Unauthenticated public lookup for the hosted `/inquire/[slug]` lead page. */
+export async function getPublicStudio(slug: string): Promise<PublicStudioInfo | null> {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(slug)) return null;
+  const res = await fetch(new URL(`/public/leads/${encodeURIComponent(slug)}`, apiOrigin()), {
+    headers: { accept: "application/json" },
+    cache: "no-store",
+    redirect: "manual",
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new ApiRequestError(res.status, "public_lookup_failed");
+  return (await res.json()) as PublicStudioInfo;
+}
+
+async function getPublicFlag(path: `/${string}`, fallback: boolean): Promise<boolean> {
+  try {
+    const res = await fetch(new URL(path, apiOrigin()), {
+      headers: { accept: "application/json" },
+      cache: "no-store",
+      redirect: "manual",
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) return fallback;
+    const data = (await res.json()) as { enabled?: boolean };
+    return Boolean(data.enabled);
+  } catch {
+    return fallback;
+  }
+}
+
+/** Public check on whether self-serve studio signup is open. */
+export async function getSignupEnabled(): Promise<boolean> {
+  return getPublicFlag("/onboarding/signup", true);
+}
+
+/** Public check on whether Google OAuth sign-in is configured. */
+export async function getGoogleAuthEnabled(): Promise<boolean> {
+  return getPublicFlag("/auth/google/status", false);
+}

@@ -1,15 +1,16 @@
 import type { Metadata } from "next";
 
 import { Page } from "@/components/ui";
-import { getMe, listBranches, listRooms } from "@/lib/api-server";
+import { getMe, getStudio, listBranches, listRooms } from "@/lib/api-server";
 
+import { EditBranchForm, StudioForm } from "./branch-editors";
 import { NewBranchForm } from "./new-branch-form";
 import { RoomsEditor } from "./rooms-editor";
 
 export const metadata: Metadata = { title: "Branches" };
 
 export default async function BranchesPage() {
-  const [me, branches, rooms] = await Promise.all([getMe(), listBranches(), listRooms()]);
+  const [me, studio, branches, rooms] = await Promise.all([getMe(), getStudio(), listBranches(), listRooms()]);
   const canManage = me.studio!.capabilities.includes("manage_branches");
 
   return (
@@ -48,14 +49,18 @@ export default async function BranchesPage() {
                   rooms={rooms.filter((r) => r.branch_id === b.id)}
                   canManage={canManage && b.active}
                 />
+                {canManage ? <EditBranchForm branch={b} /> : null}
               </article>
             ))
           )}
         </section>
 
-        <aside className="min-w-0 flex-[1_1_320px]">
+        <aside className="flex min-w-0 flex-[1_1_320px] flex-col gap-[18px]">
           {canManage ? (
-            <NewBranchForm />
+            <>
+              <NewBranchForm />
+              <StudioForm studio={studio} />
+            </>
           ) : (
             <div className="panel p-6">
               <p className="m-0 font-semibold">Only owners and managers can add branches.</p>

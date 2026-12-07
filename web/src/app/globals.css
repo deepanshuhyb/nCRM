@@ -51,7 +51,7 @@
   --n3: #ffc2d8;
   --n4: #ffcbb0;
   --counts-opacity: 0.55;
-  --float: rgba(255, 255, 255, 0.78);
+  --float: rgba(255, 255, 255, 0.94);
   --float-blur: blur(14px) saturate(150%);
   --shadow: 0 1px 2px rgba(42, 23, 38, 0.05), 0 10px 24px -18px rgba(42, 23, 38, 0.22);
   --row: var(--surface-2);
@@ -75,6 +75,7 @@
   --fallback: #ffffff;
   --focus: #2a1726;
   --field: #ffffff;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%234a3445' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   /* Graphs: the same meaning everywhere. */
   --chart: #0e7c5b;
   --chart-soft: rgba(14, 124, 91, 0.3);
@@ -105,7 +106,7 @@
   --n3: #ff8fb1;
   --n4: #1fa67a;
   --counts-opacity: 0.3;
-  --float: rgba(16, 36, 29, 0.8);
+  --float: rgba(16, 36, 29, 0.94);
   --float-blur: blur(14px) saturate(150%);
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 14px 28px -18px rgba(0, 0, 0, 0.6);
   --pill: #f1faf6;
@@ -125,6 +126,7 @@
   --fallback: #10241d;
   --focus: #f1faf6;
   --field: #0a1713;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23d5eae2' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   --chart: #1fa67a;
   --chart-soft: rgba(31, 166, 122, 0.38);
   --chart-attn: #e46a59;
@@ -149,7 +151,7 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-:where(a, button, input, select, summary, [tabindex]):focus-visible {
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 3px;
 }
@@ -376,6 +378,7 @@ body {
   }
   .field:hover { border-color: var(--muted); }
   .field::placeholder { color: var(--muted); opacity: 1; }
+  textarea.field { padding: 12px 14px; line-height: 1.45; resize: vertical; }
   .field[aria-invalid="true"] { border-color: var(--attn); }
   .field-code {
     font-family: var(--font-display);
@@ -442,14 +445,28 @@ body {
   }
 
   .select {
-    min-height: 44px;
-    padding: 0 36px 0 14px;
+    -webkit-appearance: none;
+    appearance: none;
+    min-height: 46px;
+    padding: 12px 42px 12px 14px;
     border-radius: 12px;
     border: 1px solid var(--ghost-border);
-    background: var(--field);
+    background-color: var(--field);
+    background-image: var(--select-chevron);
+    background-repeat: no-repeat;
+    background-position: right 14px center;
+    background-size: 16px 16px;
     color: var(--ink);
-    font: 600 14px var(--font-sans);
+    font: 600 14px/1.4 var(--font-sans);
+    line-height: 1.4;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: border-color var(--fast) var(--ease);
   }
+  .select:hover:not(:disabled) { border-color: var(--muted); }
+  .select:disabled { opacity: 0.6; cursor: not-allowed; }
 
   /* ------------------------------------------------------------- shell
    * Desktop: a sidebar beside the page. Phones: a slim top bar and a
@@ -464,6 +481,7 @@ body {
     position: sticky;
     top: 0;
     height: 100dvh;
+    overflow-y: auto;
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
@@ -526,6 +544,7 @@ body {
       z-index: 20;
       border-radius: 20px;
       padding: 4px;
+      view-transition-name: bottom-nav;
     }
     .bottom-nav a {
       display: flex;
@@ -539,6 +558,7 @@ body {
       font-weight: 700;
       color: var(--soft);
       text-decoration: none;
+      -webkit-tap-highlight-color: transparent;
     }
     .bottom-nav a[aria-current="page"] { background: var(--pill); color: var(--on-pill); }
   }
@@ -852,7 +872,37 @@ body {
  * React's <ViewTransition> gives these class names to the browser's View
  * Transitions API. Old content leaves fast; new content arrives a little
  * slower and rises 8px. A name that exists on both pages (a student in the
- * list and on their profile) travels between its two positions. */
+ * list and on their profile) travels between its two positions.
+ *
+ * Keep root and the fixed phone bottom navbar out of cross-fade so the bar
+ * never blinks or lets page transitions paint on top of it. */
+::view-transition,
+::view-transition-group(*),
+::view-transition-image-pair(*),
+::view-transition-old(*),
+::view-transition-new(*) {
+  pointer-events: none;
+}
+::view-transition-group(root) {
+  animation: none;
+}
+::view-transition-old(root) {
+  display: none;
+}
+::view-transition-new(root) {
+  animation: none;
+}
+::view-transition-group(bottom-nav) {
+  z-index: 20;
+  animation: none;
+}
+::view-transition-old(bottom-nav) {
+  display: none;
+}
+::view-transition-new(bottom-nav) {
+  animation: none;
+  mix-blend-mode: normal;
+}
 ::view-transition-old(.leave) {
   animation: var(--fast) var(--ease) both vt-out;
 }
@@ -907,18 +957,23 @@ body {
   .disclosure > summary {
     list-style: none;
     cursor: pointer;
+    gap: 12px;
+    border-radius: 21px;
   }
   .disclosure > summary::-webkit-details-marker { display: none; }
   .disclosure > summary::after {
     content: "";
     width: 9px;
     height: 9px;
-    margin-left: auto;
+    margin-left: 4px;
     border-right: 2px solid currentColor;
     border-bottom: 2px solid currentColor;
     transform: translateY(-2px) rotate(45deg);
     transition: transform var(--base) var(--ease);
     flex-shrink: 0;
+  }
+  .disclosure > summary:not(:has(.ml-auto))::after {
+    margin-left: auto;
   }
   .disclosure[open] > summary::after { transform: translateY(2px) rotate(225deg); }
 

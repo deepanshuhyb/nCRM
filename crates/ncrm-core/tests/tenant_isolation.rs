@@ -46,6 +46,13 @@ async fn branch(pool: &PgPool, org: &Organization, name: &str) -> branches::Bran
 async fn a_studio_lists_only_its_own_rows(pool: PgPool) {
     let a = studio(&pool, "alpha").await;
     let b = studio(&pool, "beta").await;
+    sqlx::query(
+        "UPDATE subscriptions SET plan_code = 'growth', status = 'active' WHERE org_id = $1",
+    )
+    .bind(a.id)
+    .execute(&pool)
+    .await
+    .unwrap();
     branch(&pool, &a, "Alpha North").await;
     branch(&pool, &a, "Alpha South").await;
     branch(&pool, &b, "Beta Central").await;

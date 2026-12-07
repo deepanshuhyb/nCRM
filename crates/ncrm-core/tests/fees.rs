@@ -133,6 +133,7 @@ async fn world(pool: &PgPool, slug: &str) -> World {
             room_id: None,
             instructor_id: Some(teacher.id),
             capacity: None,
+            drop_in_capacity: None,
             starts_on: Some(today - Duration::days(60)),
             ends_on: None,
             slots: vec![Slot {
@@ -1079,4 +1080,512 @@ async fn another_studio_sees_no_fees(pool: PgPool) {
         .unwrap();
     assert_eq!(first.payment.receipt_no, 1);
     let _ = (alpha.pack, alpha.chirag, beta.free_pack);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn part_waivers_and_discounts_adjust_charge_and_guard_bounds(pool: PgPool) {
+    use ncrm_core::fees::{AdjustmentKind, WaiveCharge};
+    let w = world(&pool, "waive").await;
+    let mut t = tx(&pool, &w).await;
+    let owner = actor(&w.owner);
+    let desk = actor(&w.desk);
+
+    let after = fees::add_charge(&mut t, desk, w.bela, charge("Annual Fee", 100_000, w.today))
+        .await
+        .unwrap();
+    let charge_id = after.charges[0].id;
+    // Pay ₹300 first; ₹700 remains open.
+    fees::record_payment(&mut t, desk, w.bela, pay(30_000, PaymentMethod::Cash))
+        .await
+        .unwrap();
+
+    // Front desk cannot apply a discount or waiver.
+    let denied = fees::waive_charge(
+        &mut t,
+        desk,
+        charge_id,
+        WaiveCharge {
+            kind: AdjustmentKind::Discount,
+            amount_paise: 10_000,
+            reason: "Sibling".into(),
+        },
+    )
+    .await;
+    assert!(matches!(denied, Err(Error::Forbidden)), "{denied:?}");
+
+    // Cannot waive more than what is left open (₹700).
+    let too_much = fees::waive_charge(
+        &mut t,
+        owner,
+        charge_id,
+        WaiveCharge {
+            kind: AdjustmentKind::Waiver,
+            amount_paise: 80_000,
+            reason: "Too much".into(),
+        },
+    )
+    .await;
+    assert!(matches!(too_much, Err(Error::Conflict(_))), "{too_much:?}");
+
+    // Owner gives ₹200 sibling discount -> ₹500 remains open.
+    let discounted = fees::waive_charge(
+        &mut t,
+        owner,
+        charge_id,
+        WaiveCharge {
+            kind: AdjustmentKind::Discount,
+            amount_paise: 20_000,
+            reason: "Sibling discount".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(discounted.due_paise, 50_000);
+    assert_eq!(discounted.charges[0].waived_paise, 20_000);
+    assert_eq!(discounted.charges[0].paid_paise, 30_000);
+
+    // Paying ₹600 settles only the remaining ₹500 and keeps ₹100 advance!
+    let rc = fees::record_payment(&mut t, desk, w.bela, pay(60_000, PaymentMethod::Upi))
+        .await
+        .unwrap();
+    assert_eq!(rc.still_due_paise, 0);
+    assert_eq!(rc.payment.unallocated_paise, 10_000);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn backfill_creates_earlier_months_for_midyear_joiners_only_once(pool: PgPool) {
+    use ncrm_core::fees::BackfillRequest;
+    let w = world(&pool, "backfill").await;
+    let mut t = tx(&pool, &w).await;
+    let owner = actor(&w.owner);
+    let desk = actor(&w.desk);
+
+    // Move Asha's enrollment start back 2 months.
+    let m1 = (w.month - Duration::days(1)).replace_day(1).unwrap();
+    let m2 = (m1 - Duration::days(1)).replace_day(1).unwrap();
+    sqlx::query("UPDATE enrollments SET starts_on = $1 WHERE org_id = $2 AND student_id = $3")
+        .bind(m2)
+        .bind(w.org.id)
+        .bind(w.asha)
+        .execute(t.conn())
+        .await
+        .unwrap();
+
+    // Advance payment sits waiting; backfilling consumes it automatically.
+    fees::record_payment(&mut t, desk, w.asha, pay(50_000, PaymentMethod::Cash))
+        .await
+        .unwrap();
+
+    // Front desk cannot run backfill.
+    assert!(matches!(
+        fees::backfill_months(
+            &mut t,
+            desk,
+            BackfillRequest {
+                from_month: m2,
+                to_month: Some(m1),
+            },
+        )
+        .await,
+        Err(Error::Forbidden)
+    ));
+
+    let res = fees::backfill_months(
+        &mut t,
+        owner,
+        BackfillRequest {
+            from_month: m2,
+            to_month: Some(m1),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.created, 2);
+    let asha = fees::for_student(&mut t, desk, w.asha).await.unwrap();
+    assert_eq!(asha.charges.len(), 2);
+    // ₹2,000 + ₹2,000 - ₹500 advance = ₹3,500 due, both past due!
+    assert_eq!((asha.due_paise, asha.overdue_paise), (350_000, 350_000));
+
+    // Re-running backfill never duplicates months.
+    let again = fees::backfill_months(
+        &mut t,
+        owner,
+        BackfillRequest {
+            from_month: m2,
+            to_month: Some(m1),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.created, 0);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn send_receipt_whatsapp_and_message_wallet_metering(pool: PgPool) {
+    use ncrm_core::jobs;
+    use ncrm_core::messaging::{self, Incoming, NewTemplate};
+    use ncrm_core::students::NewContact;
+    use ncrm_core::whatsapp::MessageSender;
+
+    let w = world(&pool, "wallet").await;
+    let mut t = tx(&pool, &w).await;
+    let owner = actor(&w.owner);
+    let desk = actor(&w.desk);
+
+    // Give Bela a mother with a phone.
+    let kid = students::create(
+        &mut t,
+        desk,
+        NewStudent {
+            name: "Kavya".into(),
+            date_of_birth: None,
+            branch_id: None,
+            notes: None,
+            joined_on: None,
+            contacts: vec![NewContact {
+                name: "Leela".into(),
+                phone: "+919811100088".into(),
+                relation: ncrm_core::students::Relation::Mother,
+                is_primary: true,
+            }],
+        },
+    )
+    .await
+    .unwrap()
+    .student
+    .id;
+    let tpl = messaging::create_template(
+        &mut t,
+        owner,
+        NewTemplate {
+            name: "fee_receipt".into(),
+            language: "en".into(),
+            category: "utility".into(),
+            body: "Hi {{1}}, we received {{2}} (Receipt #{{3}}). Still due: {{4}}.".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let pmt = fees::record_payment(&mut t, desk, kid, pay(150_000, PaymentMethod::Upi))
+        .await
+        .unwrap()
+        .payment;
+
+    // Outside 24h without mentioning template explicitly -> auto-picks approved `fee_receipt` template.
+    let before_wallet = messaging::wallet(&mut t, owner).await.unwrap();
+    let sent = fees::send_receipt_whatsapp(&mut t, desk, pmt.id, None)
+        .await
+        .unwrap();
+    assert!(sent.via_template);
+    t.commit().await.unwrap();
+
+    let outbox = jobs::send_messages(&pool, &MessageSender::Test)
+        .await
+        .unwrap();
+    assert_eq!(outbox.sent, 1);
+
+    let mut t = tx(&pool, &w).await;
+    let after_wallet = messaging::wallet(&mut t, owner).await.unwrap();
+    assert_eq!(
+        after_wallet.credits_balance,
+        before_wallet.credits_balance - 1
+    );
+    assert_eq!(after_wallet.used_this_month, 1);
+
+    // Exhaust wallet and confirm template sends fail safely rather than going negative.
+    sqlx::query("UPDATE message_wallets SET credits_balance = 0 WHERE org_id = $1")
+        .bind(w.org.id)
+        .execute(t.conn())
+        .await
+        .unwrap();
+    let pmt2 = fees::record_payment(&mut t, desk, kid, pay(50_000, PaymentMethod::Cash))
+        .await
+        .unwrap()
+        .payment;
+    fees::send_receipt_whatsapp(&mut t, desk, pmt2.id, Some(tpl.id))
+        .await
+        .unwrap();
+    t.commit().await.unwrap();
+
+    let pass = jobs::send_messages(&pool, &MessageSender::Test)
+        .await
+        .unwrap();
+    assert_eq!(pass.sent, 0);
+    assert_eq!(pass.failed, 1);
+
+    let mut t = tx(&pool, &w).await;
+    assert_eq!(
+        messaging::wallet(&mut t, owner)
+            .await
+            .unwrap()
+            .credits_balance,
+        0
+    );
+    // Top up works for owner, refused for manager/desk.
+    assert!(matches!(
+        messaging::top_up_wallet(&mut t, actor(&w.manager), 50, Some("Test".into())).await,
+        Err(Error::Forbidden)
+    ));
+    let topped = messaging::top_up_wallet(&mut t, owner, 50, Some("Top up".into()))
+        .await
+        .unwrap();
+    assert_eq!(topped.credits_balance, 50);
+
+    // Clean unused import if any.
+    let _ = Incoming {
+        from: "+919811100088".into(),
+        wa_message_id: "w".into(),
+        text: "hi".into(),
+        profile_name: None,
+    };
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn fee_reminder_schedule_escalation_and_fallback(pool: PgPool) {
+    use ncrm_core::fees::ReminderSettings;
+    use ncrm_core::jobs;
+    use ncrm_core::messaging::{self, Incoming, NewTemplate};
+    use ncrm_core::students::NewContact;
+
+    let w = world(&pool, "remind").await;
+    let mut t = tx(&pool, &w).await;
+    let owner = actor(&w.owner);
+    let desk = actor(&w.desk);
+
+    // Kid 1 has phone & active 24h inbox window; Kid 2 has no phone (needs fallback).
+    let with_phone = students::create(
+        &mut t,
+        desk,
+        NewStudent {
+            name: "Dev".into(),
+            date_of_birth: None,
+            branch_id: None,
+            notes: None,
+            joined_on: None,
+            contacts: vec![NewContact {
+                name: "Sita".into(),
+                phone: "+919811100077".into(),
+                relation: ncrm_core::students::Relation::Mother,
+                is_primary: true,
+            }],
+        },
+    )
+    .await
+    .unwrap()
+    .student
+    .id;
+    let no_phone = new_student(&mut t, desk, "Gauri", None).await;
+
+    messaging::receive(
+        &mut t,
+        &Incoming {
+            from: "+919811100077".into(),
+            wa_message_id: "wamid.open".into(),
+            text: "Hi".into(),
+            profile_name: Some("Sita".into()),
+        },
+    )
+    .await
+    .unwrap();
+    messaging::create_template(
+        &mut t,
+        owner,
+        NewTemplate {
+            name: "fee_reminder".into(),
+            language: "en".into(),
+            category: "utility".into(),
+            body: "Hi {{1}}, {{2}} for {{3}} is due ({{4}}).".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Charge 1: due in 3 days (Stage 1 upcoming); Charge 2: overdue by 8 days (Stage 4 escalate).
+    fees::add_charge(
+        &mut t,
+        desk,
+        with_phone,
+        charge("Tuition", 100_000, w.today + Duration::days(3)),
+    )
+    .await
+    .unwrap();
+    fees::add_charge(
+        &mut t,
+        desk,
+        with_phone,
+        charge("Old tuition", 120_000, w.today - Duration::days(8)),
+    )
+    .await
+    .unwrap();
+    fees::add_charge(
+        &mut t,
+        desk,
+        no_phone,
+        charge("Uniform", 50_000, w.today - Duration::days(3)),
+    )
+    .await
+    .unwrap();
+
+    fees::set_reminder_settings(
+        &mut t,
+        owner,
+        ReminderSettings {
+            enabled: true,
+            upcoming_days: 3,
+            overdue_days: 3,
+            escalate_days: 7,
+        },
+    )
+    .await
+    .unwrap();
+    t.commit().await.unwrap();
+
+    let first = jobs::send_fee_reminders(&pool).await.unwrap();
+    assert_eq!(first.sent_whatsapp, 2, "{first:?}");
+    assert_eq!(first.escalated, 1, "{first:?}");
+    assert_eq!(first.fallback_recorded, 1, "{first:?}");
+
+    // Strictly idempotent on re-run.
+    let second = jobs::send_fee_reminders(&pool).await.unwrap();
+    assert_eq!(
+        (
+            second.sent_whatsapp,
+            second.sent_template,
+            second.escalated,
+            second.fallback_recorded
+        ),
+        (0, 0, 0, 0)
+    );
+
+    let mut t = tx(&pool, &w).await;
+    let ov = fees::reminder_overview(&mut t, owner).await.unwrap();
+    assert_eq!(ov.fallbacks.len(), 1);
+    assert_eq!(ov.fallbacks[0].student_name, "Gauri");
+    let flagged: bool =
+        sqlx::query_scalar("SELECT needs_staff FROM conversations WHERE phone = '+919811100077'")
+            .fetch_one(t.conn())
+            .await
+            .unwrap();
+    assert!(flagged, "escalated overdue fee must flag staff attention");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn dues_filters_by_overdue_search_and_enforces_limits_and_rls(pool: PgPool) {
+    let w = world(&pool, "dues-filters").await;
+    let other = world(&pool, "dues-other").await;
+    let mut t = tx(&pool, &w).await;
+    let desk = actor(&w.desk);
+    let me = actor(&w.owner);
+
+    let priya = students::create(
+        &mut t,
+        me,
+        NewStudent {
+            name: "Priya Kapoor".into(),
+            date_of_birth: None,
+            branch_id: Some(w.north),
+            notes: None,
+            joined_on: None,
+            contacts: vec![students::NewContact {
+                name: "Sunita".into(),
+                phone: "9811177665".into(),
+                relation: students::Relation::Mother,
+                is_primary: true,
+            }],
+        },
+    )
+    .await
+    .unwrap()
+    .student
+    .id;
+
+    // Asha Kid owes non-overdue future/today fee; Priya owes an overdue fee.
+    fees::add_charge(
+        &mut t,
+        desk,
+        w.asha,
+        charge("Costume", 50_000, w.today + Duration::days(3)),
+    )
+    .await
+    .unwrap();
+    fees::add_charge(
+        &mut t,
+        desk,
+        priya,
+        charge("Old fee", 80_000, w.today - Duration::days(5)),
+    )
+    .await
+    .unwrap();
+
+    // overdue_only skips Asha Kid
+    let overdue = fees::dues(
+        &mut t,
+        desk,
+        DuesQuery {
+            overdue_only: Some(true),
+            ..DuesQuery::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(overdue.items.len(), 1);
+    assert_eq!(overdue.items[0].student_name, "Priya Kapoor");
+    assert_eq!(overdue.total, 1);
+
+    // Search by name fragment (case-insensitive)
+    let by_name = fees::dues(
+        &mut t,
+        desk,
+        DuesQuery {
+            q: Some("priya".into()),
+            ..DuesQuery::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(by_name.items.len(), 1);
+    assert_eq!(by_name.items[0].student_id, priya);
+
+    // Search by contact phone digits (>= 4)
+    let by_phone = fees::dues(
+        &mut t,
+        desk,
+        DuesQuery {
+            q: Some("77665".into()),
+            ..DuesQuery::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(by_phone.items.len(), 1);
+    assert_eq!(by_phone.items[0].student_id, priya);
+
+    // Query > 80 chars is refused cleanly
+    let too_long = fees::dues(
+        &mut t,
+        desk,
+        DuesQuery {
+            q: Some("x".repeat(81)),
+            ..DuesQuery::default()
+        },
+    )
+    .await;
+    assert!(matches!(too_long, Err(Error::Invalid(_))));
+    t.commit().await.unwrap();
+
+    // Cross-tenant isolation: searching Studio A phone/branch from Studio B sees 0 rows
+    let mut b_tx = tx(&pool, &other).await;
+    let b_dues = fees::dues(
+        &mut b_tx,
+        actor(&other.owner),
+        DuesQuery {
+            branch_id: Some(w.north),
+            q: Some("77665".into()),
+            ..DuesQuery::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(b_dues.total, 0);
+    assert!(b_dues.items.is_empty());
 }

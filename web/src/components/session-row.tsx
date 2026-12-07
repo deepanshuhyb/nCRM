@@ -34,10 +34,15 @@ export function SessionRow({ s, mine, showDate }: { s: SessionSummary; mine: boo
         <span className={st.tag}>{st.label}</span>
       </span>
       <Travels kind="session" id={s.id}>
-        <span className="h-card self-start">{s.batch_name}</span>
+        <span className="flex flex-wrap items-center gap-2 self-start">
+          <span className="h-card">{s.batch_name}</span>
+          {s.manual ? <span className="tag tag-quiet">Adjusted</span> : null}
+          {s.waitlisted > 0 ? <span className="tag tag-attn">{s.waitlisted} waitlisted</span> : null}
+        </span>
       </Travels>
       <span className="caption">
         {[s.branch_name, s.room_name, mine ? "You teach" : s.instructor_name].filter(Boolean).join(" · ")}
+        {s.booked > 0 ? ` · ${s.booked} booked` : ""}
         {s.teacher_present === true ? " · teacher in" : s.teacher_present === false ? " · teacher absent" : ""}
       </span>
       {s.status === "scheduled" && total > 0 ? (

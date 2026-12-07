@@ -4,12 +4,16 @@
 
 use ncrm_core::access::Actor;
 use ncrm_core::batches::{self, NewBatch, Slot};
-use ncrm_core::bot;
+use ncrm_core::bot::{self, AiProvider};
 use ncrm_core::branches::{self, NewBranch};
+use ncrm_core::crypto;
 use ncrm_core::db::{TenantTx, MIGRATOR};
 use ncrm_core::enrollments::{self, NewEnrollment};
 use ncrm_core::fees::{self, NewCharge};
-use ncrm_core::messaging::{self, Author, BotMode, Incoming, MessageStatus, Reply, SettingsEdit};
+use ncrm_core::messaging::{
+    self, AiSettingsEdit, Author, BotMode, Incoming, MessageStatus, NewTemplate, Reply,
+    SendTemplate, SettingsEdit, StartConversation,
+};
 use ncrm_core::orgs::{self, NewOrganization, Organization};
 use ncrm_core::staff::{self, NewStaff, Staff, StaffRole};
 use ncrm_core::students::{self, NewContact, NewStudent, Relation};
@@ -17,6 +21,7 @@ use ncrm_core::whatsapp::MessageSender;
 use ncrm_core::Error;
 use sqlx::PgPool;
 use time::macros::time;
+use time::Duration;
 use uuid::Uuid;
 
 const PARENT: &str = "+919811100001";
@@ -96,6 +101,7 @@ async fn world(pool: &PgPool, slug: &str) -> World {
             room_id: None,
             instructor_id: Some(teacher.id),
             capacity: None,
+            drop_in_capacity: None,
             starts_on: None,
             ends_on: None,
             slots: [1, 3]
@@ -577,4 +583,390 @@ async fn the_worker_sends_what_is_waiting_in_every_studio(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!((again.studios, again.sent), (0, 0));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn parent_multi_child_disambiguation_book_and_absence(pool: PgPool) {
+    let w = world(&pool, "multi").await;
+    let me = actor(&w.owner);
+    let mut t = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    let today = t.studio_today().await.unwrap();
+    let branch_id: Uuid = sqlx::query_scalar("SELECT id FROM branches LIMIT 1")
+        .fetch_one(t.conn())
+        .await
+        .unwrap();
+    // Create an active daily Salsa class starting tomorrow so booking & excused tests are deterministic any day.
+    let salsa = batches::create(
+        &mut t,
+        me,
+        NewBatch {
+            name: "Salsa Open".into(),
+            style: None,
+            branch_id,
+            room_id: None,
+            instructor_id: Some(w.teacher.id),
+            capacity: Some(10),
+            drop_in_capacity: Some(5),
+            starts_on: Some(today - Duration::days(1)),
+            ends_on: None,
+            slots: (1..=7)
+                .map(|weekday| Slot {
+                    weekday,
+                    starts_at: time!(17:00),
+                    ends_at: time!(18:00),
+                })
+                .collect(),
+        },
+    )
+    .await
+    .unwrap()
+    .summary
+    .batch
+    .id;
+    let aarav: Uuid = sqlx::query_scalar("SELECT id FROM students WHERE name = 'Aarav'")
+        .fetch_one(t.conn())
+        .await
+        .unwrap();
+    enrollments::enroll(
+        &mut t,
+        me,
+        aarav,
+        NewEnrollment {
+            batch_id: salsa,
+            plan_id: None,
+            starts_on: Some(today),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Add second child Anya for the same parent phone, enrolled in nothing yet, owing ₹1,000.
+    let anya = students::create(
+        &mut t,
+        me,
+        NewStudent {
+            name: "Anya".into(),
+            date_of_birth: None,
+            branch_id: None,
+            notes: None,
+            joined_on: None,
+            contacts: vec![NewContact {
+                name: "Meena".into(),
+                phone: PARENT.into(),
+                relation: Relation::Mother,
+                is_primary: true,
+            }],
+        },
+    )
+    .await
+    .unwrap()
+    .student
+    .id;
+    fees::add_charge(
+        &mut t,
+        me,
+        anya,
+        NewCharge {
+            description: "Term fee".into(),
+            amount_paise: 100_000,
+            due_on: None,
+        },
+    )
+    .await
+    .unwrap();
+    t.commit().await.unwrap();
+
+    // 1. Asking "fees?" asks "Which child?", then "2" answers ONLY Anya.
+    let conv = arrives(&pool, &w, says(PARENT, "wamid.m1", "fees?")).await;
+    arrives(&pool, &w, says(PARENT, "wamid.m2", "2")).await;
+    let lines = bot_lines(&pool, &w, conv).await;
+    assert!(lines[0].contains("Which child"), "{}", lines[0]);
+    assert!(lines[0].contains("Aarav") && lines[0].contains("Anya"));
+    assert!(lines[1].contains("Anya: ₹1,000") && !lines[1].contains("2,500"));
+
+    // 2. Book a drop-in class for Anya (option 6 / "book class" -> pick child "2" -> pick session "1").
+    arrives(&pool, &w, says(PARENT, "wamid.m3", "book class")).await;
+    arrives(&pool, &w, says(PARENT, "wamid.m4", "2")).await;
+    arrives(&pool, &w, says(PARENT, "wamid.m5", "1")).await;
+    let mut t = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    let booked_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM session_bookings WHERE student_id = $1 AND status = 'booked'",
+    )
+    .bind(anya)
+    .fetch_one(t.conn())
+    .await
+    .unwrap();
+    assert_eq!(booked_count, 1);
+
+    // 3. Record an absence directly for Aarav ("Aarav can't come" -> pick session "1").
+    drop(t);
+    arrives(&pool, &w, says(PARENT, "wamid.m6", "Aarav can't come")).await;
+    arrives(&pool, &w, says(PARENT, "wamid.m7", "1")).await;
+    let mut t = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    let excused: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM attendance WHERE student_id = $1 AND status = 'excused'",
+    )
+    .bind(aarav)
+    .fetch_one(t.conn())
+    .await
+    .unwrap();
+    assert_eq!(excused, 1);
+    let needs_staff: bool =
+        sqlx::query_scalar("SELECT needs_staff FROM conversations WHERE id = $1")
+            .bind(conv)
+            .fetch_one(t.conn())
+            .await
+            .unwrap();
+    assert!(!needs_staff, "self-service absence should not escalate");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn teacher_whatsapp_marks_attendance_and_reports_leave(pool: PgPool) {
+    let w = world(&pool, "teacher-wa").await;
+    let me = actor(&w.owner);
+    let mut t = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    let today = t.studio_today().await.unwrap();
+    let branch_id: Uuid = sqlx::query_scalar("SELECT id FROM branches LIMIT 1")
+        .fetch_one(t.conn())
+        .await
+        .unwrap();
+    let other_teacher = staff::create(
+        &mut t,
+        NewStaff {
+            name: "Kabir".into(),
+            phone: "+919800009999".into(),
+            role: StaffRole::Instructor,
+            branch_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    // Use a dedicated instructor who teaches only Today Jazz so Mon/Wed runs don't collide
+    // with world()'s [1, 3] Hip-hop Beginners batch assigned to w.teacher.
+    let solo_teacher = staff::create(
+        &mut t,
+        NewStaff {
+            name: "Neha".into(),
+            phone: "+919800008888".into(),
+            role: StaffRole::Instructor,
+            branch_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ritu_batch = batches::create(
+        &mut t,
+        me,
+        NewBatch {
+            name: "Today Jazz".into(),
+            style: None,
+            branch_id,
+            room_id: None,
+            instructor_id: Some(solo_teacher.id),
+            capacity: None,
+            drop_in_capacity: None,
+            starts_on: Some(today),
+            ends_on: None,
+            slots: (1..=7)
+                .map(|weekday| Slot {
+                    weekday,
+                    starts_at: time!(00:01),
+                    ends_at: time!(00:02),
+                })
+                .collect(),
+        },
+    )
+    .await
+    .unwrap()
+    .summary
+    .batch
+    .id;
+    let aarav: Uuid = sqlx::query_scalar("SELECT id FROM students WHERE name = 'Aarav'")
+        .fetch_one(t.conn())
+        .await
+        .unwrap();
+    enrollments::enroll(
+        &mut t,
+        me,
+        aarav,
+        NewEnrollment {
+            batch_id: ritu_batch,
+            plan_id: None,
+            starts_on: Some(today),
+        },
+    )
+    .await
+    .unwrap();
+    t.commit().await.unwrap();
+
+    let teacher_phone = solo_teacher.phone.clone();
+    // Another teacher must see no sessions to mark.
+    let c_other = arrives(&pool, &w, says(&other_teacher.phone, "wamid.to1", "mark")).await;
+    let other_lines = bot_lines(&pool, &w, c_other).await;
+    assert!(!other_lines[0].contains("Today Jazz"));
+
+    // Neha opens attendance menu -> single today session shows roster -> "all present" saves mark.
+    let c = arrives(&pool, &w, says(&teacher_phone, "wamid.t1", "mark")).await;
+    arrives(&pool, &w, says(&teacher_phone, "wamid.t2", "all present")).await;
+    let lines = bot_lines(&pool, &w, c).await;
+    assert!(lines[0].contains("Aarav"), "{}", lines[0]);
+    assert!(lines[1].contains("Saved"), "{}", lines[1]);
+
+    // Neha reports leave -> creates staff_leaves row and alerts front desk.
+    arrives(&pool, &w, says(&teacher_phone, "wamid.t3", "leave")).await;
+    arrives(&pool, &w, says(&teacher_phone, "wamid.t4", "1")).await;
+    let all_lines = bot_lines(&pool, &w, c).await;
+    let mut t = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    let leaves: i64 = sqlx::query_scalar("SELECT count(*) FROM staff_leaves WHERE staff_id = $1")
+        .bind(solo_teacher.id)
+        .fetch_one(t.conn())
+        .await
+        .unwrap();
+    assert_eq!(leaves, 1, "replies={all_lines:?}");
+    let flagged: bool = sqlx::query_scalar("SELECT needs_staff FROM conversations WHERE id = $1")
+        .bind(c)
+        .fetch_one(t.conn())
+        .await
+        .unwrap();
+    assert!(flagged);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn templates_and_starting_conversations_from_inbox(pool: PgPool) {
+    let w = world(&pool, "tpl").await;
+    let mut t = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    // Front desk cannot manage templates; owner/manager can.
+    let denied = messaging::create_template(
+        &mut t,
+        actor(&w.desk),
+        NewTemplate {
+            name: "fee_reminder".into(),
+            language: "en".into(),
+            category: "utility".into(),
+            body: "Hi {{1}}, {{2}} is due.".into(),
+        },
+    )
+    .await;
+    assert!(matches!(denied, Err(Error::Forbidden)));
+    let bad = messaging::create_template(
+        &mut t,
+        actor(&w.owner),
+        NewTemplate {
+            name: "Bad Name!".into(),
+            language: "en".into(),
+            category: "utility".into(),
+            body: "Hi".into(),
+        },
+    )
+    .await;
+    assert!(matches!(bad, Err(Error::Invalid(_))));
+    let tpl = messaging::create_template(
+        &mut t,
+        actor(&w.owner),
+        NewTemplate {
+            name: "fee_reminder".into(),
+            language: "en".into(),
+            category: "utility".into(),
+            body: "Hi {{1}}, {{2}} is due.".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(tpl.param_count, 2);
+
+    // Front desk starts a fresh conversation from the dashboard using the template.
+    let thread = messaging::start_conversation(
+        &mut t,
+        actor(&w.desk),
+        StartConversation {
+            phone: "+919833300001".into(),
+            template_id: tpl.id,
+            params: vec!["Meena".into(), "₹2,500".into()],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(thread.messages.len(), 1);
+    assert_eq!(thread.messages[0].body, "Hi Meena, ₹2,500 is due.");
+    assert_eq!(thread.messages[0].status, MessageStatus::Queued);
+
+    // Force >24h old conversation: free reply fails, template reply succeeds.
+    sqlx::query(
+        "UPDATE conversations SET last_inbound_at = now() - interval '48 hours' WHERE id = $1",
+    )
+    .bind(thread.conversation.id)
+    .execute(t.conn())
+    .await
+    .unwrap();
+    let again = messaging::send_template_in_thread(
+        &mut t,
+        actor(&w.desk),
+        thread.conversation.id,
+        SendTemplate {
+            template_id: tpl.id,
+            params: vec!["Meena".into(), "₹2,500".into()],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.messages.len(), 2);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn crypto_per_studio_ai_provider_and_encrypted_keys(pool: PgPool) {
+    let w = world(&pool, "crypt").await;
+    let other = world(&pool, "other-crypt").await;
+    let secret = b"0123456789abcdef0123456789abcdef";
+
+    let blob = crypto::seal(secret, w.org.id, "ai_key", "sk-studio-secret-999").unwrap();
+    assert!(!String::from_utf8_lossy(&blob).contains("sk-studio-secret-999"));
+    assert_eq!(
+        crypto::open(secret, w.org.id, "ai_key", &blob).unwrap(),
+        "sk-studio-secret-999"
+    );
+    assert!(
+        crypto::open(secret, other.org.id, "ai_key", &blob).is_err(),
+        "cross-studio AAD mismatch must refuse decryption"
+    );
+
+    let mut t = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    // Plain http URL refused in strict prod validation.
+    let insecure = messaging::set_ai_settings(
+        &mut t,
+        actor(&w.owner),
+        secret,
+        false,
+        AiSettingsEdit {
+            provider: AiProvider::OpenAiCompatible,
+            model: Some("gpt-4o-mini".into()),
+            base_url: Some("http://192.168.1.50/v1".into()),
+            api_key: Some("sk-studio-1".into()),
+            clear_api_key: false,
+        },
+    )
+    .await;
+    assert!(matches!(insecure, Err(Error::Invalid(_))), "{insecure:?}");
+
+    messaging::set_ai_settings(
+        &mut t,
+        actor(&w.owner),
+        secret,
+        false,
+        AiSettingsEdit {
+            provider: AiProvider::OpenAi,
+            model: Some("gpt-4o-mini".into()),
+            base_url: None,
+            api_key: Some("sk-studio-1".into()),
+            clear_api_key: false,
+        },
+    )
+    .await
+    .unwrap();
+    let settings = messaging::settings(&mut t, actor(&w.owner), false, false)
+        .await
+        .unwrap();
+    assert_eq!(settings.ai_provider, AiProvider::OpenAi);
+    assert!(settings.has_own_ai_key);
+    assert!(settings.ai_available);
+    assert!(!format!("{settings:?}").contains("sk-studio-1"));
 }

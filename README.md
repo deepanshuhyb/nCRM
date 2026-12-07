@@ -8,6 +8,7 @@ integrations for class-based businesses.
 - How studios are kept apart: [docs/TENANCY.md](docs/TENANCY.md)
 - Design language: [docs/DESIGN.md](docs/DESIGN.md)
 - Plan and progress: [docs/PLAN.md](docs/PLAN.md)
+- **Temporary test credentials (remove before prod):** [docs/TEMP_TEST_CREDENTIALS.md](docs/TEMP_TEST_CREDENTIALS.md)
 
 ## Layout
 

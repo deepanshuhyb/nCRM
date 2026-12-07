@@ -19,12 +19,13 @@ OWNER = next((a for a in args if a.isdigit()), MANAGER)
 
 allow_more_codes()
 student = sql("select id from students where status = 'active' order by name limit 1")
+studio_slug = sql("select slug from organizations order by created_at limit 1")
 klass = sql("select id from batches where active order by name limit 1")
 session = sql("select s.id from sessions s join organizations o on o.id = s.org_id where s.on_date = (now() at time zone o.timezone)::date order by s.starts_at desc limit 1")
 receipt = sql("select id from payments order by receipt_no limit 1")
-PATHS = ["/", "/attendance", "/students", "/students/new", f"/students/{student}", f"/students/{student}#fees",
-         f"/students/{student}#attendance", f"/students/{student}#details", "/students/import", "/fees",
-         "/classes", "/classes/new", f"/classes/{klass}", "/classes/plans", "/team", "/branches", "/more"]
+PATHS = ["/", "/attendance", "/students", "/leads", "/students/new", f"/students/{student}", f"/students/{student}#fees",
+         f"/students/{student}#attendance", f"/students/{student}#progress", f"/students/{student}#details", "/students/import", "/fees",
+         "/classes", "/events", "/classes/new", f"/classes/{klass}", "/classes/plans", "/reports", "/team", "/studio", "/branches", "/more"]
 chat = sql("select id from conversations order by last_message_at desc limit 1")
 PATHS += ["/inbox"] + ([f"/inbox/{chat}"] if chat else [])
 if session: PATHS.insert(2, f"/attendance/{session}")
@@ -98,10 +99,26 @@ with sync_playwright() as p:
     # Signed out.
     context = browser.new_context(viewport={"width": 390, "height": 844})
     page = context.new_page()
-    page.goto(URL + "/sign-in", wait_until="networkidle")
-    for kind, what in page.evaluate(CHECK.replace("'main *, .sidebar *, .topbar *, .bottom-nav *'", "'main *'")):
-        found[(kind, "/sign-in", what)].add("phone/daylight")
-    if SHOTS: page.screenshot(path=str(OUT / "phone_daylight_sign-in.png"), full_page=True)
+    public_paths = [
+        "/sign-in",
+        "/sign-up",
+        "/forgot-password",
+        "/reset-password",
+        "/verify-email",
+        "/auth/google/callback",
+        "/privacy",
+        "/terms",
+        "/refunds",
+    ]
+    if studio_slug:
+        public_paths.append(f"/inquire/{studio_slug}")
+    for pub_path in public_paths:
+        page.goto(URL + pub_path, wait_until="networkidle")
+        for kind, what in page.evaluate(CHECK.replace("'main *, .sidebar *, .topbar *, .bottom-nav *'", "'main *'")):
+            found[(kind, pub_path, what)].add("phone/daylight")
+        if SHOTS:
+            pname = pub_path.strip("/").replace("/", "_")
+            page.screenshot(path=str(OUT / f"phone_daylight_{pname}.png"), full_page=True)
     browser.close()
 
 by_kind = collections.defaultdict(list)

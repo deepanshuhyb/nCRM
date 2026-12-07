@@ -690,3 +690,117 @@ async fn join_dates_follow_the_studio_calendar_and_can_be_backdated(pool: PgPool
         Date::from_calendar_date(2026, Month::November, 23).unwrap()
     );
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn contacts_delete_trigger_protects_linked_contacts_and_merge_cleans_up(pool: PgPool) {
+    let org = studio(&pool, "alpha").await;
+    let desk = person(&pool, &org, "+919800000003", StaffRole::FrontDesk).await;
+    let mut tx = TenantTx::begin(&pool, org.id).await.unwrap();
+    let a = students::create(
+        &mut tx,
+        actor(&desk),
+        NewStudent {
+            name: "Aarav".into(),
+            date_of_birth: None,
+            branch_id: None,
+            notes: None,
+            joined_on: None,
+            contacts: vec![
+                NewContact {
+                    name: "Mom Old".into(),
+                    phone: "9811100001".into(),
+                    relation: Relation::Mother,
+                    is_primary: true,
+                },
+                NewContact {
+                    name: "Mom New".into(),
+                    phone: "9811100002".into(),
+                    relation: Relation::Mother,
+                    is_primary: false,
+                },
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    let old_id = a.contacts[0].contact_id;
+    let new_id = a.contacts[1].contact_id;
+    tx.commit().await.unwrap();
+
+    // Database refuses direct DELETE on a contact still linked to a student.
+    let mut tx = TenantTx::begin(&pool, org.id).await.unwrap();
+    let err = sqlx::query("DELETE FROM contacts WHERE id = $1")
+        .bind(old_id)
+        .execute(tx.conn())
+        .await
+        .expect_err("linked contact delete must fail");
+    assert!(
+        err.to_string().contains("contacts_unlinked_before_delete")
+            || err.to_string().contains("still linked"),
+        "unexpected error: {err}"
+    );
+    tx.rollback().await.unwrap();
+
+    // Merging moves/reconciles links and removes the unlinked source contact.
+    let mut tx = TenantTx::begin(&pool, org.id).await.unwrap();
+    let kept = students::merge_contacts(&mut tx, actor(&desk), new_id, old_id)
+        .await
+        .unwrap();
+    assert_eq!(kept.id, new_id);
+    assert_eq!(kept.student_count, 1);
+    let gone: i64 = sqlx::query_scalar("SELECT count(*) FROM contacts WHERE id = $1")
+        .bind(old_id)
+        .fetch_one(tx.conn())
+        .await
+        .unwrap();
+    assert_eq!(gone, 0);
+    tx.commit().await.unwrap();
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn studio_provision_creates_org_and_owner_atomically(pool: PgPool) {
+    let (org, owner) = orgs::provision(
+        &pool,
+        orgs::ProvisionStudio {
+            name: "Dance Lab".into(),
+            slug: "dance-lab".into(),
+            owner_phone: "9876543210".into(),
+            owner_name: "Asha Rao".into(),
+            timezone: Some("Asia/Kolkata".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(org.slug, "dance-lab");
+    assert_eq!(owner.role, StaffRole::Owner);
+    assert_eq!(owner.phone, "+919876543210");
+
+    // Duplicate slug fails.
+    let dup = orgs::provision(
+        &pool,
+        orgs::ProvisionStudio {
+            name: "Other".into(),
+            slug: "dance-lab".into(),
+            owner_phone: "9876543211".into(),
+            owner_name: "Ravi".into(),
+            timezone: None,
+        },
+    )
+    .await;
+    assert!(matches!(dup, Err(Error::Conflict(_))), "{dup:?}");
+
+    // Bad timezone fails without leaving an organization behind.
+    let bad = orgs::provision(
+        &pool,
+        orgs::ProvisionStudio {
+            name: "Bad TZ".into(),
+            slug: "bad-tz".into(),
+            owner_phone: "9876543212".into(),
+            owner_name: "Ravi".into(),
+            timezone: Some("Nowhere/Place".into()),
+        },
+    )
+    .await;
+    assert!(matches!(bad, Err(Error::Invalid(_))), "{bad:?}");
+    assert!(orgs::find_by_slug(&pool, "bad-tz").await.unwrap().is_none());
+}

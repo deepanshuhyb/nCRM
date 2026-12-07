@@ -67,6 +67,7 @@ async fn studio(pool: &PgPool, slug: &str) -> (Uuid, Actor) {
             room_id: None,
             instructor_id: None,
             capacity: None,
+            drop_in_capacity: None,
             starts_on: Some(today - Duration::days(30)),
             ends_on: None,
             slots: (1..=7)
@@ -261,4 +262,134 @@ async fn cleanup_removes_only_what_is_old(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(kept.iter().map(|h| h[0]).collect::<Vec<_>>(), [1, 2, 5]);
+
+    // Stale distributed rate-limit rows older than 1 day are swept cleanly while fresh ones remain.
+    sqlx::query(
+        "INSERT INTO platform.rate_limits (bucket, client_key, window_started_at, hits)
+         VALUES ('code', '198.51.100.1', now() - interval '2 days', 5),
+                ('code', '198.51.100.2', now() - interval '10 minutes', 2)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let _ = auth::cleanup(&pool).await.unwrap();
+    let remaining_ips: Vec<String> =
+        sqlx::query_scalar("SELECT client_key FROM platform.rate_limits ORDER BY client_key")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining_ips, ["198.51.100.2"]);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn concurrent_worker_ticks_never_duplicate_reminders_or_morning_summaries(pool: PgPool) {
+    let (org_id, me) = studio(&pool, "workers").await;
+    // Trigger fee reminders + morning summary simultaneously across two worker tasks.
+    let mut t = TenantTx::begin(&pool, org_id).await.unwrap();
+    let student_id: Uuid = sqlx::query_scalar("SELECT id FROM students LIMIT 1")
+        .fetch_one(t.conn())
+        .await
+        .unwrap();
+    let today = t.studio_today().await.unwrap();
+    students::add_contact(
+        &mut t,
+        me,
+        student_id,
+        ncrm_core::students::NewContact {
+            name: "Parent".into(),
+            phone: "+919877700001".into(),
+            relation: ncrm_core::students::Relation::Mother,
+            is_primary: true,
+        },
+    )
+    .await
+    .unwrap();
+    ncrm_core::messaging::receive(
+        &mut t,
+        &ncrm_core::messaging::Incoming {
+            from: "+919877700001".into(),
+            wa_message_id: "wamid.worker.1".into(),
+            text: "hi".into(),
+            profile_name: Some("Parent".into()),
+        },
+    )
+    .await
+    .unwrap();
+    ncrm_core::messaging::receive(
+        &mut t,
+        &ncrm_core::messaging::Incoming {
+            from: "+919800000001".into(),
+            wa_message_id: "wamid.worker.owner".into(),
+            text: "morning".into(),
+            profile_name: Some("Asha Owner".into()),
+        },
+    )
+    .await
+    .unwrap();
+    fees::set_reminder_settings(
+        &mut t,
+        me,
+        fees::ReminderSettings {
+            enabled: true,
+            upcoming_days: 30,
+            overdue_days: 1,
+            escalate_days: 30,
+        },
+    )
+    .await
+    .unwrap();
+    ncrm_core::reports::set_morning_summary(&mut t, me, true)
+        .await
+        .unwrap();
+    // Ensure overdue charge falls inside reminder window.
+    let _ = today;
+    sqlx::query("UPDATE organizations SET fee_due_day = 1 WHERE id = $1")
+        .bind(org_id)
+        .execute(t.conn())
+        .await
+        .unwrap();
+    fees::ensure_current_month(&mut t).await.unwrap();
+    t.commit().await.unwrap();
+    sqlx::query("UPDATE charges SET due_on = $1 WHERE org_id = $2")
+        .bind(today - Duration::days(3))
+        .bind(org_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Two concurrent upkeep ticks + two reminder ticks + two morning summary ticks.
+    let (u1, u2) = tokio::join!(
+        jobs::studio_upkeep(&pool, org_id),
+        jobs::studio_upkeep(&pool, org_id)
+    );
+    assert!(u1.is_ok() && u2.is_ok(), "upkeep: {u1:?} {u2:?}");
+
+    let (r1, r2) = tokio::join!(
+        jobs::send_fee_reminders(&pool),
+        jobs::send_fee_reminders(&pool)
+    );
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    assert!(r1.errors.is_empty() && r2.errors.is_empty());
+
+    let (m1, m2) = tokio::join!(
+        jobs::send_morning_summaries(&pool),
+        jobs::send_morning_summaries(&pool)
+    );
+    let m1 = m1.unwrap();
+    let m2 = m2.unwrap();
+    assert!(m1.errors.is_empty() && m2.errors.is_empty());
+
+    let reminder_logs = count(&pool, org_id, "SELECT count(*) FROM fee_reminder_logs").await;
+    let out_messages = count(
+        &pool,
+        org_id,
+        "SELECT count(*) FROM messages WHERE direction = 'out'",
+    )
+    .await;
+    assert_eq!(reminder_logs, 1, "must log reminder once");
+    assert_eq!(
+        out_messages, 2,
+        "expected exactly 1 fee reminder + 1 morning summary queued"
+    );
 }

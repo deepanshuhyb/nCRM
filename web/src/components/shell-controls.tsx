@@ -6,22 +6,27 @@ import { useState } from "react";
 
 import { Icon } from "@/components/icons";
 import { apiSend } from "@/lib/api-client";
-import { BOTTOM_NAV_SLOTS, type NavItem } from "@/lib/nav";
+import { BOTTOM_NAV_SLOTS, type NavGroup, type NavItem } from "@/lib/nav";
 
 function isActive(pathname: string, href: string) {
   return href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(`${href}/`);
 }
 
-/** The desktop sidebar's page list. */
-export function SideNav({ items }: { items: NavItem[] }) {
+/** The desktop sidebar's grouped page list. */
+export function SideNav({ groups }: { groups: NavGroup[] }) {
   const pathname = usePathname();
   return (
-    <nav aria-label="Main" className="flex flex-col gap-[3px]">
-      {items.map((item) => (
-        <Link key={item.href} href={item.href} className="nav-item" aria-current={isActive(pathname, item.href) ? "page" : undefined}>
-          <Icon name={item.icon} />
-          {item.label}
-        </Link>
+    <nav aria-label="Main" className="flex flex-col gap-3">
+      {groups.map((group, idx) => (
+        <div key={group.id} className="flex flex-col gap-[3px]">
+          <p className={`caption m-0 px-3 font-semibold ${idx === 0 ? "pt-0 pb-1" : "pt-1 pb-1"}`}>{group.label}</p>
+          {group.items.map((item) => (
+            <Link key={item.href} href={item.href} className="nav-item" aria-current={isActive(pathname, item.href) ? "page" : undefined}>
+              <Icon name={item.icon} />
+              {item.label}
+            </Link>
+          ))}
+        </div>
       ))}
     </nav>
   );

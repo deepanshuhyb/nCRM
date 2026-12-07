@@ -16,6 +16,13 @@ const TWO_STUDIOS: &str = "+919876500002";
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn an_owner_signs_in_and_manages_branches(pool: PgPool) {
     let alpha = studio(&pool, "alpha").await;
+    sqlx::query(
+        "UPDATE subscriptions SET plan_code = 'growth', status = 'active' WHERE org_id = $1",
+    )
+    .bind(alpha.id)
+    .execute(&pool)
+    .await
+    .unwrap();
     let beta = studio(&pool, "beta").await;
     branch(&pool, &alpha, "Alpha North").await;
     branch(&pool, &beta, "Beta Central").await;

@@ -25,12 +25,46 @@ export type Membership = {
   role: Role;
 };
 
-export type CurrentStudio = Membership & { capabilities: Capability[] };
+export type CurrentStudio = Membership & {
+  capabilities: Capability[];
+  plan_code: string;
+  subscription_status: string;
+  subscription_active: boolean;
+  whatsapp_connected: boolean;
+};
 
 export type Me = {
   phone: string;
+  email: string | null;
+  email_verified: boolean;
+  has_password: boolean;
+  google_linked?: boolean;
   studio: CurrentStudio | null;
   memberships: Membership[];
+};
+
+export type AccountSnapshot = {
+  phone: string;
+  email: string | null;
+  email_verified: boolean;
+  has_password: boolean;
+  google_linked?: boolean;
+};
+
+export type SignupResponse = {
+  studio: Studio;
+  owner_id: string;
+  signed_in: boolean;
+  email_verified?: boolean;
+  next_step: "verify_email" | "dashboard" | "verify_otp";
+};
+
+export type Studio = {
+  id: string;
+  name: string;
+  slug: string;
+  timezone: string;
+  created_at: string;
 };
 
 export type Branch = {
@@ -57,6 +91,7 @@ export type StaffMember = {
   org_id: string;
   branch_id: string | null;
   phone: string;
+  email?: string | null;
   name: string;
   role: Role;
   active: boolean;
@@ -89,6 +124,14 @@ export type ContactLink = {
   student_count: number;
 };
 
+export type ContactSummary = {
+  id: string;
+  name: string;
+  phone: string;
+  student_count: number;
+  student_names: string[];
+};
+
 export type Student = {
   id: string;
   org_id: string;
@@ -102,6 +145,9 @@ export type Student = {
   entered_on: string;
   created_at: string;
   updated_at: string;
+  version: number;
+  parental_consent_status: "not_required" | "pending" | "verified" | "withdrawn";
+  erased_at: string | null;
 };
 
 export type StudentDetail = Student & { contacts: ContactLink[] };
@@ -160,9 +206,11 @@ export type Batch = {
   name: string;
   style: string | null;
   capacity: number | null;
+  drop_in_capacity: number | null;
   starts_on: string;
   ends_on: string | null;
   active: boolean;
+  version: number;
   created_at: string;
   updated_at: string;
 };
@@ -234,6 +282,7 @@ export type CreditLot = {
   price_paise: number;
   expires_on: string | null;
   expired: boolean;
+  is_makeup: boolean;
   note: string | null;
   created_at: string;
 };
@@ -252,6 +301,8 @@ export type ImportPreviewRow = {
   outcome: ImportOutcome;
   notes: string[];
   branch_name: string | null;
+  class_name: string | null;
+  plan_name: string | null;
   joined_on: string;
   date_of_birth: string | null;
   contacts: { name: string; phone: string; relation: Relation }[];
@@ -270,7 +321,7 @@ export type ImportPreview = {
   rows: ImportPreviewRow[];
 };
 
-export type ImportResult = { added: number; skipped: number };
+export type ImportResult = { added: number; enrolled: number; skipped: number };
 
 export type AttendanceStatus = "present" | "late" | "absent" | "excused";
 
@@ -287,12 +338,16 @@ export type SessionSummary = {
   batch_name: string;
   branch_id: string;
   branch_name: string;
+  room_id: string | null;
   room_name: string | null;
   on_date: string;
   starts_at: string;
   ends_at: string;
   status: "scheduled" | "cancelled";
   cancel_reason: string | null;
+  manual: boolean;
+  capacity: number | null;
+  drop_in_capacity: number | null;
   instructor_id: string | null;
   instructor_name: string | null;
   teacher_present: boolean | null;
@@ -300,7 +355,21 @@ export type SessionSummary = {
   came: number;
   away: number;
   unmarked: number;
+  booked: number;
+  waitlisted: number;
   ended: boolean;
+};
+
+export type BookingStatus = "booked" | "waitlisted" | "cancelled";
+
+export type SessionBooking = {
+  id: string;
+  student_id: string;
+  student_name: string;
+  status: BookingStatus;
+  credits_left: number;
+  waitlist_position: number | null;
+  booked_at: string;
 };
 
 export type RosterMark = {
@@ -314,7 +383,33 @@ export type RosterMark = {
   absences_in_a_row: number;
 };
 
-export type SessionDetail = SessionSummary & { can_mark: boolean; roster: RosterMark[] | null };
+export type SessionDetail = SessionSummary & {
+  can_mark: boolean;
+  has_marks: boolean;
+  roster: RosterMark[] | null;
+  bookings: SessionBooking[] | null;
+};
+
+export type BookingOutcome = {
+  booking: SessionBooking;
+  session: SessionDetail;
+};
+
+export type CancelBookingOutcome = {
+  promoted_student_id: string | null;
+  promoted_student_name: string | null;
+  session: SessionDetail;
+};
+
+export type StudentBreak = {
+  id: string;
+  student_id: string;
+  starts_on: string;
+  ends_on: string;
+  reason: string | null;
+  active_now: boolean;
+  created_at: string;
+};
 
 export type AttendanceAlerts = {
   unmarked: SessionSummary[];
@@ -324,7 +419,7 @@ export type AttendanceAlerts = {
 export type StudentAttendance = {
   came: number;
   missed: number;
-  recent: { on_date: string; batch_name: string; status: AttendanceStatus; drop_in: boolean }[];
+  recent: { id: string; on_date: string; batch_name: string; status: AttendanceStatus; drop_in: boolean; has_makeup: boolean }[];
 };
 
 // ------------------------------------------------------------------ fees
@@ -347,6 +442,7 @@ export type Charge = {
   kind: ChargeKind;
   description: string;
   amount_paise: number;
+  waived_paise: number;
   paid_paise: number;
   due_on: string;
   period_start: string | null;
@@ -354,6 +450,18 @@ export type Charge = {
   created_at: string;
   voided_at: string | null;
   void_reason: string | null;
+};
+
+export type PaymentLink = {
+  id: string;
+  student_id: string;
+  amount_paise: number;
+  description: string;
+  provider_link_id: string;
+  short_url: string;
+  status: string;
+  payment_id: string | null;
+  created_at: string;
 };
 
 export type Payment = {
@@ -380,6 +488,63 @@ export type StudentFees = {
   advance_paise: number;
   charges: Charge[];
   payments: Payment[];
+  payment_links: PaymentLink[];
+};
+
+export type RazorpaySettings = {
+  configured: boolean;
+  key_id: string | null;
+  has_key_secret: boolean;
+  has_webhook_secret: boolean;
+};
+
+export type ReminderSettings = {
+  enabled: boolean;
+  upcoming_days: number;
+  overdue_days: number;
+  escalate_days: number;
+};
+
+export type ReminderFallback = {
+  id: string;
+  student_id: string;
+  student_name: string;
+  charge_id: string;
+  description: string;
+  stage: number;
+  channel: string;
+  amount_paise: number;
+  due_on: string;
+  created_at: string;
+};
+
+export type ReminderOverview = {
+  settings: ReminderSettings;
+  fallbacks: ReminderFallback[];
+};
+
+export type WalletEntry = {
+  id: string;
+  kind: string;
+  credits: number;
+  category: string | null;
+  note: string | null;
+  created_at: string;
+};
+
+export type WalletPack = {
+  code: string;
+  label: string;
+  credits: number;
+  price_paise: number;
+};
+
+export type MessageWallet = {
+  credits_balance: number;
+  used_this_month: number;
+  entries: WalletEntry[];
+  live_billing: boolean;
+  packs: WalletPack[];
 };
 
 export type Receipt = {
@@ -433,9 +598,54 @@ export type FeesReport = {
 };
 export type MeetingCount = { on_date: string; starts_at: string; status: "scheduled" | "cancelled"; came: number; away: number };
 
+export type DaySummary = {
+  date: string;
+  came: number;
+  away: number;
+  joined: number;
+  left: number;
+};
+
+export type RangeReport = {
+  from: string;
+  to: string;
+  total_came: number;
+  total_away: number;
+  total_joined: number;
+  total_left: number;
+  days: DaySummary[];
+  collection: {
+    collected_paise: number;
+    payments_count: number;
+    days: { date: string; collected_paise: number }[];
+  } | null;
+  dues: {
+    due_paise: number;
+    overdue_paise: number;
+    students_owing: number;
+  } | null;
+};
+
+export type MorningSummarySettings = {
+  enabled: boolean;
+  preview: string;
+};
+
 // ---------------------------------------------------------------- WhatsApp
 
 export type BotMode = "off" | "menu" | "ai";
+export type AiProvider = "platform" | "anthropic" | "openai" | "openai_compatible";
+
+export type WaTemplate = {
+  id: string;
+  name: string;
+  language: string;
+  category: "utility" | "marketing" | "authentication";
+  body: string;
+  param_count: number;
+  approved: boolean;
+  created_at: string;
+};
 
 export type Conversation = {
   id: string;
@@ -459,6 +669,7 @@ export type Conversation = {
   bot_paused: boolean;
   /** WhatsApp only delivers a reply within 24 hours of their last message. */
   can_reply: boolean;
+  failed_messages: number;
 };
 
 export type ChatMessage = {
@@ -468,6 +679,10 @@ export type ChatMessage = {
   staff_name: string | null;
   body: string;
   status: "received" | "queued" | "sending" | "sent" | "delivered" | "read" | "failed";
+  error_code: number | null;
+  media_id: string | null;
+  media_mime: string | null;
+  media_filename: string | null;
   created_at: string;
   /** The studio's date (YYYY-MM-DD) and clock time ("18:05") for it. */
   on_date: string;
@@ -483,7 +698,202 @@ export type MessagingSettings = {
   bot_mode: BotMode;
   /** Messages really go out. False means test mode. */
   live: boolean;
-  /** The server has an AI key, so AI mode can use it. */
+  /** Platform or studio AI credentials are configured. */
   ai_available: boolean;
+  ai_provider: AiProvider;
+  ai_model: string | null;
+  ai_base_url: string | null;
+  has_own_ai_key: boolean;
+  has_studio_waba_token: boolean;
+  meta_token_expired: boolean;
   waiting: number;
+};
+
+// -------------------------------------------- Phase 6: compliance & events
+
+export type ConsentMethod = "whatsapp_otp" | "signed_form" | "verified_guardian";
+export type ConsentStatus = "not_required" | "pending" | "verified" | "withdrawn";
+
+export type ParentalConsent = {
+  id: string;
+  student_id: string;
+  guardian_contact_id: string | null;
+  method: ConsentMethod;
+  status: "pending" | "verified" | "withdrawn";
+  proof_note: string | null;
+  recorded_by: string;
+  created_at: string;
+};
+
+export type ProgressLevel = "emerging" | "developing" | "proficient" | "performance_ready";
+
+export const PROGRESS_LEVEL_LABEL: Record<ProgressLevel, string> = {
+  emerging: "Emerging",
+  developing: "Developing",
+  proficient: "Proficient",
+  performance_ready: "Performance ready",
+};
+
+export type StudentProgress = {
+  id: string;
+  student_id: string;
+  batch_id: string | null;
+  batch_name: string | null;
+  recorded_by: string;
+  recorded_by_name: string;
+  skill: string;
+  level: ProgressLevel;
+  notes: string | null;
+  recorded_on: string;
+  created_at: string;
+};
+
+export type StudioEvent = {
+  id: string;
+  branch_id: string;
+  branch_name: string;
+  title: string;
+  description: string | null;
+  event_date: string;
+  starts_at: string;
+  ends_at: string;
+  capacity: number | null;
+  fee_paise: number;
+  active: boolean;
+  registered_count: number;
+  created_at: string;
+};
+
+export type EventRegistration = {
+  id: string;
+  event_id: string;
+  student_id: string;
+  student_name: string;
+  status: "registered" | "attended" | "cancelled";
+  created_at: string;
+};
+
+export type EventDetail = StudioEvent & {
+  registrations: EventRegistration[] | null;
+};
+
+// ----------------------------------------- Phase 7: onboarding, leads, SaaS
+
+export type PlanTier = {
+  code: string;
+  name: string;
+  price_paise: number;
+  max_branches: number | null;
+  max_students: number | null;
+  description: string;
+};
+
+export type Subscription = {
+  id: string;
+  plan_code: string;
+  status: "trialing" | "active" | "past_due" | "cancelled";
+  price_paise: number;
+  current_period_start: string;
+  current_period_end: string;
+  cancel_at_period_end: boolean;
+  gateway_subscription_id: string | null;
+  gateway_checkout_url: string | null;
+};
+
+export type BillingInvoice = {
+  id: string;
+  invoice_no: string;
+  plan_code: string;
+  amount_paise: number;
+  gst_paise: number;
+  total_paise: number;
+  status: "open" | "paid" | "void";
+  gateway_payment_id: string | null;
+  test_mode: boolean;
+  paid_at: string | null;
+  created_at: string;
+};
+
+export type BillingSummary = {
+  subscription: Subscription;
+  plans: PlanTier[];
+  invoices: BillingInvoice[];
+  gstin: string | null;
+  gst_rate_bps: number;
+  live_mode: boolean;
+};
+
+export type BillingInvoiceDetail = {
+  invoice: BillingInvoice;
+  studio_name: string;
+  gstin: string | null;
+  gst_rate_bps: number;
+};
+
+export type LeadSource = "form" | "instagram" | "meta_lead_ad" | "whatsapp" | "walk_in";
+export type LeadStatus = "new" | "contacted" | "trial_scheduled" | "converted" | "lost";
+
+export const LEAD_SOURCE_LABEL: Record<LeadSource, string> = {
+  form: "Web form",
+  instagram: "Instagram",
+  meta_lead_ad: "Meta Lead Ad",
+  whatsapp: "WhatsApp",
+  walk_in: "Walk-in",
+};
+
+export const LEAD_STATUS_LABEL: Record<LeadStatus, string> = {
+  new: "New",
+  contacted: "Contacted",
+  trial_scheduled: "Trial scheduled",
+  converted: "Converted",
+  lost: "Lost",
+};
+
+export type StudioLead = {
+  id: string;
+  org_id: string;
+  branch_id: string | null;
+  name: string;
+  phone: string;
+  source: LeadSource;
+  interested_style: string | null;
+  notes: string | null;
+  external_lead_id: string | null;
+  status: LeadStatus;
+  converted_student_id: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ApiKey = {
+  id: string;
+  name: string;
+  key_prefix: string;
+  scopes: string[];
+  last_used_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+};
+
+export type IssuedApiKey = ApiKey & {
+  plaintext_token: string;
+};
+
+export type StudioWebhook = {
+  id: string;
+  url: string;
+  events: string[];
+  active: boolean;
+  failed_deliveries: number;
+  created_at: string;
+};
+
+export type FailedWebhookDelivery = {
+  id: string;
+  webhook_id: string;
+  webhook_url: string;
+  event_type: string;
+  attempts: number;
+  last_status_code: number | null;
+  created_at: string;
 };

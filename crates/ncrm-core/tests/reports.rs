@@ -92,6 +92,7 @@ async fn world(pool: &PgPool, slug: &str) -> World {
             room_id: None,
             instructor_id: Some(teacher.id),
             capacity: None,
+            drop_in_capacity: None,
             starts_on: Some(today - Duration::days(60)),
             ends_on: None,
             slots: (1..=7)
@@ -491,4 +492,305 @@ async fn a_classs_history_shows_marked_meetings_only(pool: PgPool) {
         let r = reports::class_history(&mut t, actor(&w.owner), id).await;
         assert!(matches!(r, Err(Error::NotFound)), "{r:?}");
     }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn daily_rollup_tables_stay_identical_to_live_queries_and_isolate_studios(pool: PgPool) {
+    use ncrm_core::reports::RangeQuery;
+    let w = world(&pool, "rollup-a").await;
+    let other = world(&pool, "rollup-b").await;
+    let mut t = tx(&pool, &w).await;
+    let d1 = w.today - Duration::days(3);
+    let d2 = w.today - Duration::days(1);
+
+    mark(&mut t, &w, d1, &[(0, Present), (1, Absent)]).await;
+    mark(&mut t, &w, d2, &[(0, Late), (1, Excused)]).await;
+    fees::add_charge(
+        &mut t,
+        actor(&w.desk),
+        w.kids[0],
+        NewCharge {
+            description: "Term".into(),
+            amount_paise: 150_000,
+            due_on: Some(d1),
+        },
+    )
+    .await
+    .unwrap();
+    let paid = fees::record_payment(
+        &mut t,
+        actor(&w.desk),
+        w.kids[0],
+        NewPayment {
+            amount_paise: 80_000,
+            method: PaymentMethod::Upi,
+            reference: None,
+            note: None,
+            received_on: Some(d2),
+        },
+    )
+    .await
+    .unwrap();
+    let void_me = fees::record_payment(
+        &mut t,
+        actor(&w.desk),
+        w.kids[1],
+        NewPayment {
+            amount_paise: 20_000,
+            method: PaymentMethod::Cash,
+            reference: None,
+            note: None,
+            received_on: Some(d2),
+        },
+    )
+    .await
+    .unwrap();
+    fees::void_payment(
+        &mut t,
+        actor(&w.owner),
+        void_me.payment.id,
+        Void {
+            reason: "Mistake".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    reports::refresh_rollups(&mut t, w.today - Duration::days(7), w.today)
+        .await
+        .unwrap();
+
+    let (r_came, r_away, r_paid, r_cnt): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT coalesce(sum(came), 0)::bigint,
+                coalesce(sum(away), 0)::bigint,
+                coalesce(sum(collected_paise), 0)::bigint,
+                coalesce(sum(payments_count), 0)::bigint
+           FROM daily_studio_rollups
+          WHERE on_date BETWEEN $1 AND $2",
+    )
+    .bind(w.today - Duration::days(7))
+    .bind(w.today)
+    .fetch_one(t.conn())
+    .await
+    .unwrap();
+    assert_eq!((r_came, r_away, r_paid, r_cnt), (2, 2, 80_000, 1));
+
+    let for_owner = reports::range(
+        &mut t,
+        actor(&w.owner),
+        RangeQuery {
+            from: Some(w.today - Duration::days(7)),
+            to: Some(w.today),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(for_owner.days.len(), 8);
+    assert_eq!(for_owner.total_came, r_came);
+    assert_eq!(for_owner.total_away, r_away);
+    assert_eq!(
+        for_owner.collection.as_ref().unwrap().collected_paise,
+        paid.payment.amount_paise
+    );
+
+    // Front desk sees attendance/students/dues, NOT collection! Instructor sees attendance/students only!
+    let for_desk = reports::range(
+        &mut t,
+        actor(&w.desk),
+        RangeQuery {
+            from: Some(w.today - Duration::days(7)),
+            to: Some(w.today),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(for_desk.collection.is_none());
+    assert!(for_desk.dues.is_some());
+    let for_teacher = reports::range(
+        &mut t,
+        actor(&w.teacher),
+        RangeQuery {
+            from: Some(w.today - Duration::days(7)),
+            to: Some(w.today),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(for_teacher.collection.is_none());
+    assert!(for_teacher.dues.is_none());
+
+    // Other studio's rollups stay isolated at zero.
+    let mut tb = tx(&pool, &other).await;
+    let b_paid: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(collected_paise), 0)::bigint FROM daily_studio_rollups",
+    )
+    .fetch_one(tb.conn())
+    .await
+    .unwrap();
+    assert_eq!(b_paid, 0);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn csv_export_neutralizes_formula_injection_and_enforces_roles(pool: PgPool) {
+    use ncrm_core::reports::{ExportKind, RangeQuery};
+    let w = world(&pool, "csvsafe").await;
+    let mut t = tx(&pool, &w).await;
+
+    // Formula-injection hazards in student name and charge description.
+    let evil = students::create(
+        &mut t,
+        actor(&w.desk),
+        NewStudent {
+            name: "=cmd|'/c calc'!A0".into(),
+            date_of_birth: None,
+            branch_id: None,
+            notes: None,
+            joined_on: None,
+            contacts: vec![],
+        },
+    )
+    .await
+    .unwrap()
+    .student
+    .id;
+    fees::add_charge(
+        &mut t,
+        actor(&w.desk),
+        evil,
+        NewCharge {
+            description: "+SUM(1,2)".into(),
+            amount_paise: 50_000,
+            due_on: Some(w.today),
+        },
+    )
+    .await
+    .unwrap();
+    fees::record_payment(
+        &mut t,
+        actor(&w.desk),
+        evil,
+        NewPayment {
+            amount_paise: 10_000,
+            method: PaymentMethod::Upi,
+            reference: Some("@malicious".into()),
+            note: None,
+            received_on: Some(w.today),
+        },
+    )
+    .await
+    .unwrap();
+
+    let dues_csv = reports::export_csv(
+        &mut t,
+        actor(&w.owner),
+        ExportKind::Dues,
+        RangeQuery {
+            from: Some(w.today),
+            to: Some(w.today),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(dues_csv.contains("'=cmd|'/c calc'!A0"), "{dues_csv}");
+    assert!(!dues_csv.contains("\n=cmd"), "{dues_csv}");
+
+    let pay_csv = reports::export_csv(
+        &mut t,
+        actor(&w.owner),
+        ExportKind::Payments,
+        RangeQuery {
+            from: Some(w.today),
+            to: Some(w.today),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(pay_csv.contains("'=cmd"), "{pay_csv}");
+
+    assert!(matches!(
+        reports::export_csv(
+            &mut t,
+            actor(&w.desk),
+            ExportKind::Payments,
+            RangeQuery::default()
+        )
+        .await,
+        Err(Error::Forbidden)
+    ));
+    assert!(matches!(
+        reports::export_csv(
+            &mut t,
+            actor(&w.teacher),
+            ExportKind::Dues,
+            RangeQuery::default()
+        )
+        .await,
+        Err(Error::Forbidden)
+    ));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn morning_summary_whatsapp_queues_once_per_day_for_owners(pool: PgPool) {
+    use ncrm_core::jobs;
+    use ncrm_core::messaging::{self, Incoming};
+    let w = world(&pool, "morn").await;
+    let mut t = tx(&pool, &w).await;
+    let owner = actor(&w.owner);
+
+    // Enable morning summary & open 24h inbox window for the owner's phone.
+    reports::set_morning_summary(&mut t, owner, true)
+        .await
+        .unwrap();
+    messaging::receive(
+        &mut t,
+        &Incoming {
+            from: w.owner.phone.clone(),
+            wa_message_id: "wamid.owner.hi".into(),
+            text: "hi".into(),
+            profile_name: Some("Asha".into()),
+        },
+    )
+    .await
+    .unwrap();
+    mark(
+        &mut t,
+        &w,
+        w.today - Duration::days(1),
+        &[(0, Present), (1, Absent)],
+    )
+    .await;
+    fees::record_payment(
+        &mut t,
+        actor(&w.desk),
+        w.kids[0],
+        NewPayment {
+            amount_paise: 150_000,
+            method: PaymentMethod::Cash,
+            reference: None,
+            note: None,
+            received_on: Some(w.today - Duration::days(1)),
+        },
+    )
+    .await
+    .unwrap();
+    t.commit().await.unwrap();
+
+    let first = jobs::send_morning_summaries(&pool).await.unwrap();
+    assert_eq!(first.sent, 1, "{first:?}");
+    let again = jobs::send_morning_summaries(&pool).await.unwrap();
+    assert_eq!(again.sent, 0, "idempotent: once per day per studio");
+
+    let mut t = tx(&pool, &w).await;
+    let body: String = sqlx::query_scalar(
+        "SELECT m.body FROM messages m
+           JOIN conversations c ON c.org_id = m.org_id AND c.id = m.conversation_id
+          WHERE c.phone = $1 AND m.direction = 'out'
+          ORDER BY m.created_at DESC LIMIT 1",
+    )
+    .bind(&w.owner.phone)
+    .fetch_one(t.conn())
+    .await
+    .unwrap();
+    assert!(body.contains("Morning summary"), "{body}");
+    assert!(body.contains("₹1,500"), "{body}");
 }
