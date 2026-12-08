@@ -8,10 +8,11 @@ use ncrm_core::access::Capability;
 use ncrm_core::db::TenantTx;
 use ncrm_core::reports::{
     self, AttendanceQuery, DayAttendance, ExportKind, FeesReport, MeetingCount, MonthStudents,
-    MorningSummarySettings, RangeQuery, RangeReport,
+    MonthlyRollup, MorningSummarySettings, RangeQuery, RangeReport,
 };
 use serde::Deserialize;
 use time::Date;
+use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::extract::{parse_id, Body, Params, Staff};
@@ -24,6 +25,18 @@ pub struct ExportQuery {
     pub from: Option<Date>,
     #[serde(default)]
     pub to: Option<Date>,
+    #[serde(default)]
+    pub branch_id: Option<Uuid>,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RollupQuery {
+    #[serde(default)]
+    pub months: Option<i64>,
+    #[serde(default)]
+    pub branch_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,29 +107,33 @@ pub async fn range(
     Ok(Json(report))
 }
 
-/// `GET /reports/export?kind=attendance|payments|dues&from=&to=`
+/// `GET /reports/export?kind=attendance|payments|dues&from=&to=&format=csv|xlsx`
 pub async fn export(
     State(state): State<AppState>,
     who: Staff,
     Params(query): Params<ExportQuery>,
 ) -> Result<Response, ApiError> {
     let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
-    let csv = reports::export_csv(
-        &mut tx,
-        who.actor(),
-        query.kind,
-        RangeQuery {
-            from: query.from,
-            to: query.to,
-        },
-    )
-    .await?;
-    tx.commit().await?;
+    let range_query = RangeQuery {
+        from: query.from,
+        to: query.to,
+        branch_id: query.branch_id,
+    };
     let kind_name = match query.kind {
         ExportKind::Attendance => "attendance",
         ExportKind::Payments => "payments",
         ExportKind::Dues => "dues",
     };
+    if query.format.as_deref() == Some("xlsx") {
+        let bytes = reports::export_xlsx(&mut tx, who.actor(), query.kind, range_query).await?;
+        tx.commit().await?;
+        return Ok(crate::integrations::xlsx_response(
+            &format!("ncrm-{kind_name}-report.xlsx"),
+            bytes,
+        ));
+    }
+    let csv = reports::export_csv(&mut tx, who.actor(), query.kind, range_query).await?;
+    tx.commit().await?;
     Ok(crate::integrations::csv_response(
         &format!("ncrm-{kind_name}-report.csv"),
         csv,
@@ -146,4 +163,18 @@ pub async fn set_morning_summary(
     let ms = reports::set_morning_summary(&mut tx, who.actor(), body.enabled).await?;
     tx.commit().await?;
     Ok(Json(ms))
+}
+
+/// `GET /reports/monthly-rollup?months=&branch_id=`
+pub async fn monthly_rollup(
+    State(state): State<AppState>,
+    who: Staff,
+    Params(q): Params<RollupQuery>,
+) -> Result<Json<Vec<MonthlyRollup>>, ApiError> {
+    who.require(Capability::ViewStudio)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let rows =
+        reports::monthly_rollup(&mut tx, who.actor(), q.months.unwrap_or(6), q.branch_id).await?;
+    tx.commit().await?;
+    Ok(Json(rows))
 }

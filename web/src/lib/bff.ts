@@ -17,6 +17,7 @@ export const ALLOWED_PREFIXES = [
   "bookings",
   "branches",
   "breaks",
+  "calls",
   "charges",
   "contacts",
   "enrollments",
@@ -68,7 +69,13 @@ export const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 + 4 * 1024;
 
 /** The body limit for a path: uploads get more room, everything else 64 KB. */
 export function maxBodyBytes(segments: string[]): number {
-  return segments[0] === "students" && segments[1] === "import" ? MAX_UPLOAD_BYTES : MAX_BODY_BYTES;
+  if ((segments[0] === "students" || segments[0] === "leads") && segments[1] === "import") {
+    return MAX_UPLOAD_BYTES;
+  }
+  if (segments[0] === "inbox" && segments.length === 3 && segments[2] === "media") {
+    return MAX_UPLOAD_BYTES;
+  }
+  return MAX_BODY_BYTES;
 }
 
 /**

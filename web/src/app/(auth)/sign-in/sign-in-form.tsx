@@ -181,7 +181,7 @@ export function SignInForm({
             error={Boolean(error)}
           />
 
-          <div className="-mt-2 flex justify-end">
+          <div className="-mt-2.5 -mb-1.5 flex justify-end">
             <Link
               href="/forgot-password"
               className="soft inline-flex min-h-[44px] items-center text-sm font-semibold underline"
@@ -190,7 +190,7 @@ export function SignInForm({
             </Link>
           </div>
 
-          <p role="alert" className="field-error m-0 min-h-[1.2em]">
+          <p role="alert" className="field-error m-0 empty:hidden">
             {error}
           </p>
 
@@ -227,7 +227,7 @@ export function SignInForm({
             />
           </div>
 
-          <p role="alert" className="field-error m-0 min-h-[1.2em]">
+          <p role="alert" className="field-error m-0 empty:hidden">
             {error}
           </p>
 
@@ -269,7 +269,7 @@ export function SignInForm({
             />
           </div>
 
-          <p role="alert" className="field-error m-0 min-h-[1.2em]">
+          <p role="alert" className="field-error m-0 empty:hidden">
             {error}
           </p>
 

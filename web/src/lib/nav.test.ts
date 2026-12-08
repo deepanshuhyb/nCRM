@@ -63,5 +63,10 @@ describe("groupedNavFor", () => {
 
     const instructorGroups = groupedNavFor(INSTRUCTOR_CAPS);
     expect(instructorGroups.every((g) => g.items.length > 0)).toBe(true);
+    expect(navFor(OWNER_CAPS).some((i) => i.href === "/attendance/teachers")).toBe(true);
+    expect(navFor(INSTRUCTOR_CAPS).some((i) => i.href === "/attendance/teachers")).toBe(true);
+    expect(navFor(OWNER_CAPS).some((i) => i.href === "/calls")).toBe(true);
+    expect(navFor(FRONT_DESK_CAPS).some((i) => i.href === "/calls")).toBe(true);
+    expect(navFor(INSTRUCTOR_CAPS).some((i) => i.href === "/calls")).toBe(false);
   });
 });

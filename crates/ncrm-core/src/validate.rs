@@ -29,6 +29,23 @@ pub fn optional(value: Option<String>, max: usize, what: &str) -> Result<Option<
     Ok(value)
 }
 
+/// Optional normalized email address (max 160 chars). Empty becomes `None`.
+pub fn optional_email(value: Option<String>) -> Result<Option<String>> {
+    let Some(raw) = value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(None);
+    };
+    let normalized = crate::auth::normalize_email(&raw)?;
+    if normalized.chars().count() > 160 || normalized.chars().count() < 3 {
+        return Err(Error::Invalid(
+            "Email address must be 3 to 160 characters.".into(),
+        ));
+    }
+    Ok(Some(normalized))
+}
+
 /// A whole number within `min..=max`, when given.
 pub fn range(value: Option<i32>, min: i32, max: i32, what: &str) -> Result<Option<i32>> {
     match value {

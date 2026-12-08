@@ -27,11 +27,13 @@ use anyhow::{bail, Context};
 use ncrm_core::access::Actor;
 use ncrm_core::bot::{self, Ai, AiConfig};
 use ncrm_core::db::{self, TenantTx};
-use ncrm_core::messaging::{self, Incoming};
+use ncrm_core::leads::{self, InboundEmailPayload};
+use ncrm_core::messaging::{self, Incoming, IncomingInstagram};
 use ncrm_core::orgs::{self, ProvisionStudio};
 use ncrm_core::phone;
 use ncrm_core::staff::StaffRole;
 use ncrm_core::students;
+use ncrm_core::telephony;
 use ncrm_core::whatsapp::{MessageSender, WhatsAppConfig};
 use uuid::Uuid;
 
@@ -42,7 +44,13 @@ const USAGE: &str = "usage:
   ncrm-admin whatsapp list
   ncrm-admin whatsapp set <studio-slug> <phone-number-id> \"<number as shown>\"
   ncrm-admin whatsapp clear <studio-slug>
-  ncrm-admin whatsapp say <studio-slug> <from-number> \"<text>\"";
+  ncrm-admin whatsapp say <studio-slug> <from-number> \"<text>\"
+  ncrm-admin instagram list
+  ncrm-admin instagram set <studio-slug> <ig-account-id> [meta-page-id] [handle]
+  ncrm-admin instagram clear <studio-slug>
+  ncrm-admin instagram say <studio-slug> <sender-ig-id> \"<text>\"
+  ncrm-admin email say <studio-slug> <from-email> \"<subject>\" \"<body>\"
+  ncrm-admin call ring <studio-slug> <from-phone> [pstn|whatsapp_voice] [\"caller name\"]";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -170,6 +178,9 @@ async fn main() -> anyhow::Result<()> {
                 },
             )
             .await?;
+            if got.new {
+                let _ = leads::ensure_from_inbound_whatsapp(&mut tx, &from, None, text).await;
+            }
             tx.commit().await?;
             println!("{from}: {text}");
 
@@ -191,9 +202,149 @@ async fn main() -> anyhow::Result<()> {
                 println!("(The bot stayed quiet: it is off, or this conversation is waiting for staff. See the inbox.)");
             }
         }
+        ["instagram", "list"] => {
+            type IgRow = (
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            );
+            let rows: Vec<IgRow> = sqlx::query_as(
+                "SELECT slug, name, ig_account_id, meta_page_id, ig_username
+                       FROM organizations ORDER BY name",
+            )
+            .fetch_all(&pool)
+            .await?;
+            for (slug, name, ig, page, handle) in rows {
+                match ig {
+                    Some(ig) => println!(
+                        "{slug}  {name}  ig_account={ig}  page={}  handle={}",
+                        page.unwrap_or_default(),
+                        handle.unwrap_or_default()
+                    ),
+                    None => println!("{slug}  {name}  (no Instagram channel)"),
+                }
+            }
+        }
+        ["instagram", "set", slug, ig_account_id, rest @ ..] => {
+            let org_id = studio_id(&pool, slug).await?;
+            let meta_page_id = rest.first().copied();
+            let handle = rest.get(1).copied();
+            orgs::set_instagram_channel(
+                &pool,
+                org_id,
+                meta_page_id,
+                ig_account_id,
+                handle,
+                None,
+                &[0u8; 32],
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("Linked Instagram {ig_account_id} to {slug}.");
+        }
+        ["instagram", "clear", slug] => {
+            let org_id = studio_id(&pool, slug).await?;
+            orgs::clear_instagram_channel(&pool, org_id).await?;
+            println!("Cleared Instagram channel on {slug}.");
+        }
+        ["instagram", "say", slug, sender_ig_id, text] => {
+            if WhatsAppConfig::from_vars(|name| std::env::var(name).ok())
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                bail!("WHATSAPP_API is configured; instagram `say` is test-mode only.");
+            }
+            let org_id = studio_id(&pool, slug).await?;
+            let ai = AiConfig::from_vars(|name| std::env::var(name).ok())
+                .map_err(|why| anyhow::anyhow!("AI settings: {why}"))?
+                .map(Ai::new);
+            let mut tx = TenantTx::begin(&pool, org_id).await?;
+            let lead = leads::ensure_from_inbound_instagram(
+                &mut tx,
+                sender_ig_id,
+                Some(sender_ig_id),
+                text,
+            )
+            .await?;
+            let got = messaging::receive_instagram_incoming(
+                &mut tx,
+                &IncomingInstagram {
+                    sender_ig_id: (*sender_ig_id).into(),
+                    message_id: format!("ig-test.{}", Uuid::new_v4()),
+                    text: (*text).into(),
+                    profile_name: Some((*sender_ig_id).into()),
+                    external_handle: Some(sender_ig_id.trim_start_matches('@').into()),
+                    lead_id: lead.map(|l| l.id),
+                },
+                None,
+            )
+            .await?;
+            tx.commit().await?;
+            println!("IG @{}: {text}", sender_ig_id.trim_start_matches('@'));
+            let answered = bot::answer(&pool, org_id, got.conversation_id, ai.as_ref()).await?;
+            if answered {
+                let mut tx = TenantTx::begin(&pool, org_id).await?;
+                let reply: String = sqlx::query_scalar(
+                    "SELECT body FROM messages
+                      WHERE conversation_id = $1 AND author = 'bot'
+                      ORDER BY created_at DESC LIMIT 1",
+                )
+                .bind(got.conversation_id)
+                .fetch_one(tx.conn())
+                .await?;
+                tx.commit().await?;
+                println!("bot (IG): {reply}");
+                messaging::send_queued(&pool, org_id, &MessageSender::Test).await?;
+            } else {
+                println!("(The bot stayed quiet: see the inbox.)");
+            }
+        }
+        ["email", "say", slug, from_email, subject, body] => {
+            let lead = leads::receive_inbound_email(
+                &pool,
+                InboundEmailPayload {
+                    to: format!("info+{slug}@inbound.local"),
+                    from: (*from_email).into(),
+                    from_name: None,
+                    subject: Some((*subject).into()),
+                    text: Some((*body).into()),
+                    message_id: Some(format!("cli.{}@inbound.local", Uuid::new_v4())),
+                },
+            )
+            .await?;
+            match lead {
+                Some(l) => println!("Created email lead {} ({})", l.name, l.id),
+                None => bail!("no studio matched {slug:?}"),
+            }
+        }
+        ["call", "ring", slug, from_phone, rest @ ..] => {
+            let org_id = studio_id(&pool, slug).await?;
+            let channel = rest.first().copied().unwrap_or("pstn");
+            let caller_name = rest.get(1).copied();
+            let mut tx = TenantTx::begin(&pool, org_id).await?;
+            let log = telephony::simulate_ring(&mut tx, channel, from_phone, caller_name).await?;
+            tx.commit().await?;
+            println!(
+                "Ringing ({}) from {} [call {}]",
+                log.channel,
+                log.from_phone.as_deref().unwrap_or(from_phone),
+                log.id
+            );
+        }
         _ => bail!("{USAGE}"),
     }
     Ok(())
+}
+
+async fn studio_id(pool: &sqlx::PgPool, slug: &str) -> anyhow::Result<Uuid> {
+    sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
+        .bind(slug)
+        .fetch_optional(pool)
+        .await?
+        .with_context(|| format!("no studio with the slug {slug:?}"))
 }
 
 async fn create_studio(

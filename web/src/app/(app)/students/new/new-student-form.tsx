@@ -13,6 +13,8 @@ const MAX_CONTACTS = 4;
 export function NewStudentForm({ branches, today }: { branches: { id: string; name: string }[]; today: string }) {
   const router = useRouter();
   const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [society, setSociety] = useState("");
   const [dob, setDob] = useState("");
   const [branchId, setBranchId] = useState(branches.length === 1 ? branches[0].id : "");
   const [notes, setNotes] = useState("");
@@ -38,6 +40,8 @@ export function NewStudentForm({ branches, today }: { branches: { id: string; na
     try {
       const created = await apiSend<StudentDetail>("POST", "/students", {
         name: name.trim(),
+        email: email.trim() || null,
+        society: society.trim() || null,
         date_of_birth: dob || null,
         branch_id: branchId || null,
         notes: notes.trim() || null,
@@ -58,19 +62,46 @@ export function NewStudentForm({ branches, today }: { branches: { id: string; na
         <h2 id="student-section" className="h-section">
           Student
         </h2>
-        <div>
-          <label htmlFor="student-name" className="field-label">
-            Full name
-          </label>
-          <input
-            id="student-name"
-            className="field"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            maxLength={120}
-            autoComplete="off"
-            required
-          />
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <div>
+            <label htmlFor="student-name" className="field-label">
+              Full name
+            </label>
+            <input
+              id="student-name"
+              className="field"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              maxLength={120}
+              autoComplete="off"
+              required
+            />
+          </div>
+          <div>
+            <label htmlFor="student-email" className="field-label">
+              Email <span className="muted font-normal">(optional)</span>
+            </label>
+            <input
+              id="student-email"
+              type="email"
+              className="field"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              maxLength={160}
+            />
+          </div>
+          <div>
+            <label htmlFor="student-society" className="field-label">
+              Residential society <span className="muted font-normal">(optional)</span>
+            </label>
+            <input
+              id="student-society"
+              className="field"
+              value={society}
+              onChange={(e) => setSociety(e.target.value)}
+              maxLength={120}
+            />
+          </div>
         </div>
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div>

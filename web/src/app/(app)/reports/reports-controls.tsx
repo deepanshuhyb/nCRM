@@ -5,37 +5,44 @@ import { useState, type FormEvent } from "react";
 
 import { ApiError, apiSend } from "@/lib/api-client";
 import { addDays } from "@/lib/format";
-import type { MorningSummarySettings } from "@/lib/types";
+import type { Branch, MorningSummarySettings } from "@/lib/types";
 
-/** Custom date range selector and safe CSV export actions for /reports. */
+/** Custom date range selector, branch filter, and safe CSV/XLSX export actions for /reports. */
 export function ReportsRangeControls({
   from,
   to,
   today,
+  branches,
+  branchId,
   canFees,
   canFinancials,
 }: {
   from: string;
   to: string;
   today: string;
+  branches: Branch[];
+  branchId?: string;
   canFees: boolean;
   canFinancials: boolean;
 }) {
   const router = useRouter();
   const [start, setStart] = useState(from);
   const [end, setEnd] = useState(to);
+  const [selectedBranch, setSelectedBranch] = useState(branchId ?? "");
   const [rangeError, setRangeError] = useState<string | null>(null);
 
-  function go(f: string, t: string) {
+  function go(f: string, t: string, br: string) {
     setRangeError(null);
-    router.push(`/reports?from=${encodeURIComponent(f)}&to=${encodeURIComponent(t)}`);
+    const sp = new URLSearchParams({ from: f, to: t });
+    if (br) sp.set("branch", br);
+    router.push(`/reports?${sp.toString()}`);
   }
 
   function apply(e: FormEvent) {
     e.preventDefault();
     if (!start || !end) return setRangeError("Choose both start and end dates.");
     if (end < start) return setRangeError("End date must be on or after the start date.");
-    go(start, end);
+    go(start, end, selectedBranch);
   }
 
   const thisMonth = `${today.slice(0, 7)}-01`;
@@ -46,7 +53,9 @@ export function ReportsRangeControls({
     { label: "Last 90 days", from: addDays(today, -89), to: today },
   ];
 
-  const qs = `from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+  const exportParams = new URLSearchParams({ from, to });
+  if (branchId) exportParams.set("branch_id", branchId);
+  const qs = exportParams.toString();
   const activePreset = presets.find((p) => from === p.from && to === p.to)?.label;
 
   return (
@@ -64,7 +73,7 @@ export function ReportsRangeControls({
                 onClick={() => {
                   setStart(p.from);
                   setEnd(p.to);
-                  go(p.from, p.to);
+                  go(p.from, p.to, selectedBranch);
                 }}
               >
                 {p.label}
@@ -73,18 +82,29 @@ export function ReportsRangeControls({
           })}
         </div>
         <div className="flex flex-wrap gap-2">
-          <a href={`/api/reports/export?kind=attendance&${qs}`} download className="btn btn-ghost text-sm">
-            Export attendance CSV
+          <a href={`/api/reports/export?kind=attendance&format=csv&${qs}`} download className="btn btn-ghost text-sm">
+            Attendance CSV
+          </a>
+          <a href={`/api/reports/export?kind=attendance&format=xlsx&${qs}`} download className="btn btn-ghost text-sm">
+            Attendance Excel
           </a>
           {canFees ? (
-            <a href={`/api/reports/export?kind=dues&${qs}`} download className="btn btn-ghost text-sm">
-              Export dues CSV
-            </a>
+            <>
+              <a href={`/api/reports/export?kind=dues&format=csv&${qs}`} download className="btn btn-ghost text-sm">
+                Dues CSV
+              </a>
+              <a href={`/api/reports/export?kind=dues&format=xlsx&${qs}`} download className="btn btn-ghost text-sm">
+                Dues Excel
+              </a>
+            </>
           ) : null}
           {canFinancials ? (
             <>
-              <a href={`/api/reports/export?kind=payments&${qs}`} download className="btn btn-ghost text-sm">
-                Export payments CSV
+              <a href={`/api/reports/export?kind=payments&format=csv&${qs}`} download className="btn btn-ghost text-sm">
+                Payments CSV
+              </a>
+              <a href={`/api/reports/export?kind=payments&format=xlsx&${qs}`} download className="btn btn-ghost text-sm">
+                Payments Excel
               </a>
               <a href={`/api/reports/accounting?format=csv&${qs}`} download className="btn btn-ghost text-sm">
                 Accounting GST CSV
@@ -122,6 +142,30 @@ export function ReportsRangeControls({
               }}
             />
           </label>
+          {branches.length > 1 ? (
+            <label className="flex flex-col gap-1">
+              <span className="field-label">Branch</span>
+              <select
+                className="select"
+                style={{ minHeight: 46 }}
+                value={selectedBranch}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setSelectedBranch(next);
+                  go(start, end, next);
+                }}
+              >
+                <option value="">All branches</option>
+                {branches
+                  .filter((b) => b.active)
+                  .map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+              </select>
+            </label>
+          ) : null}
           <button type="submit" className="btn btn-dark">
             Show range
           </button>

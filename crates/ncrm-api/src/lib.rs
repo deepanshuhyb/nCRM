@@ -14,6 +14,7 @@
 pub mod attendance;
 pub mod billing;
 pub mod branches;
+pub mod calls;
 pub mod classes;
 pub mod enrollments;
 pub mod error;
@@ -40,7 +41,7 @@ use std::time::Duration;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderName, HeaderValue, StatusCode};
 use axum::middleware;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use ncrm_core::auth::{AuthConfig, CodeSender};
 use ncrm_core::billing::PlatformBillingConfig;
@@ -97,6 +98,8 @@ pub struct AppState {
     pub google_oauth: Option<GoogleOAuthConfig>,
     /// Live SaaS platform subscription & credit-pack gateway (Razorpay).
     pub platform_billing: Option<PlatformBillingConfig>,
+    /// Shared secret verifying signed inbound email-to-lead webhooks.
+    pub inbound_email_secret: Option<String>,
 }
 
 impl AppState {
@@ -129,6 +132,7 @@ impl AppState {
             meta_oauth: None,
             google_oauth: None,
             platform_billing: None,
+            inbound_email_secret: None,
         }
     }
 
@@ -223,7 +227,22 @@ pub fn router(state: AppState) -> Router {
         .route("/billing/cancel", post(billing::cancel))
         .route("/billing/tax", put(billing::set_tax))
         .route("/leads", get(leads::list).post(leads::create))
+        .route("/leads/analytics", get(leads::analytics))
+        .route("/leads/trial-sessions", get(leads::trial_sessions))
+        .route("/leads/export", get(leads::export))
+        .route(
+            "/leads/import/preview",
+            post(leads::import_preview).layer(DefaultBodyLimit::max(import::IMPORT_BODY_LIMIT)),
+        )
+        .route(
+            "/leads/import",
+            post(leads::import_commit).layer(DefaultBodyLimit::max(import::IMPORT_BODY_LIMIT)),
+        )
+        .route("/leads/import/template", get(leads::import_template))
+        .route("/leads/{id}", patch(leads::patch))
         .route("/leads/{id}/status", put(leads::update_status))
+        .route("/leads/{id}/messages", get(inbox::lead_messages))
+        .route("/leads/{id}/trial", post(leads::book_trial))
         .route("/leads/{id}/convert", post(leads::convert))
         .route("/reports/accounting", get(integrations::accounting_export))
         .route("/integrations/sheets", get(integrations::sheets_feed))
@@ -339,6 +358,7 @@ pub fn router(state: AppState) -> Router {
             "/students/{id}/breaks",
             get(attendance::list_breaks).post(attendance::create_break),
         )
+        .route("/students/{id}/messages", get(inbox::student_messages))
         .route("/breaks/{id}", delete(attendance::remove_break))
         .route("/sessions", get(attendance::day).post(attendance::create))
         .route(
@@ -353,14 +373,36 @@ pub fn router(state: AppState) -> Router {
             "/sessions/{id}/drop-ins/{student_id}",
             delete(attendance::remove_drop_in),
         )
+        .route(
+            "/sessions/{id}/trials/{lead_id}",
+            put(attendance::mark_trial),
+        )
         .route("/sessions/{id}/teacher", put(attendance::set_teacher))
         .route("/sessions/{id}/cancel", post(attendance::cancel))
         .route("/sessions/{id}/restore", post(attendance::restore))
         .route("/attendance/alerts", get(attendance::alerts))
+        .route(
+            "/attendance/teachers/summary",
+            get(attendance::teacher_summary),
+        )
+        .route(
+            "/attendance/teachers/summary/export",
+            get(attendance::export_teacher_summary),
+        )
+        .route(
+            "/attendance/teachers/leaves",
+            get(attendance::list_teacher_leaves).post(attendance::add_teacher_leave),
+        )
+        .route(
+            "/attendance/teachers/leaves/{id}",
+            delete(attendance::delete_teacher_leave),
+        )
         .route("/reports/attendance", get(reports::attendance))
         .route("/reports/students", get(reports::students))
         .route("/reports/fees", get(reports::fees))
         .route("/reports/range", get(reports::range))
+        .route("/reports/summary", get(reports::range))
+        .route("/reports/monthly-rollup", get(reports::monthly_rollup))
         .route("/reports/export", get(reports::export))
         .route(
             "/reports/morning-summary",
@@ -368,6 +410,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/batches/{id}/history", get(reports::class_history))
         .route("/fees/summary", get(fees::summary))
+        .route("/fees/overview", get(fees::overview))
+        .route("/fees/overview/export", get(fees::export_overview))
         .route("/fees/settings", put(fees::set_settings))
         .route("/fees/backfill", post(fees::backfill))
         .route(
@@ -401,10 +445,25 @@ pub fn router(state: AppState) -> Router {
         .route("/plans/{id}", put(plans::update))
         .route("/inbox", get(inbox::list))
         .route("/inbox/start", post(inbox::start))
+        .route(
+            "/inbox/quick-replies",
+            get(inbox::list_quick_replies).post(inbox::create_quick_reply),
+        )
+        .route(
+            "/inbox/quick-replies/{id}",
+            patch(inbox::update_quick_reply).delete(inbox::delete_quick_reply),
+        )
         .route("/inbox/media/{id}", get(inbox::media))
+        .route(
+            "/inbox/{id}/media",
+            post(inbox::upload_media).layer(DefaultBodyLimit::max(
+                ncrm_core::messaging::MAX_OUTBOUND_MEDIA_BYTES + 4 * 1024,
+            )),
+        )
         .route("/inbox/{id}", get(inbox::thread))
         .route("/inbox/{id}/reply", post(inbox::reply))
         .route("/inbox/{id}/template", post(inbox::send_template))
+        .route("/inbox/{id}/link-contact", post(inbox::link_contact))
         .route("/inbox/{id}/hand-back", post(inbox::hand_back))
         .route(
             "/messaging/settings",
@@ -419,6 +478,23 @@ pub fn router(state: AppState) -> Router {
         .route("/messaging/wallet", get(inbox::wallet))
         .route("/messaging/wallet/top-up", post(inbox::top_up_wallet))
         .route("/messaging/wallet/checkout", post(inbox::checkout_wallet))
+        .route(
+            "/studio/telephony",
+            get(calls::get_settings).put(calls::put_settings),
+        )
+        .route("/calls/dial", post(calls::dial))
+        .route("/calls/ringing", get(calls::ringing))
+        .route("/calls/logs", get(calls::logs))
+        .route("/calls/logs/{id}", patch(calls::patch_log))
+        .route(
+            "/calls/campaigns",
+            get(calls::list_campaigns).post(calls::create_campaign),
+        )
+        .route("/calls/campaigns/preview", post(calls::preview_campaign))
+        .route(
+            "/calls/campaigns/{id}/action",
+            post(calls::control_campaign),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security::subscription_write_guard,
@@ -434,8 +510,17 @@ pub fn router(state: AppState) -> Router {
             "/webhooks/whatsapp",
             get(webhook::verify).post(webhook::deliver),
         )
+        .route(
+            "/webhooks/instagram",
+            get(webhook::verify).post(webhook::deliver_instagram),
+        )
         .route("/webhooks/razorpay", post(webhook::razorpay))
         .route("/webhooks/leads", post(leads::meta_webhook))
+        .route(
+            "/webhooks/email-inbound",
+            post(leads::email_inbound_webhook),
+        )
+        .route("/webhooks/telephony/{provider}", post(calls::webhook))
         .route("/webhooks/billing", post(billing::webhook))
         .route("/v1/students", get(integrations::v1_students))
         .route("/v1/classes", get(integrations::v1_classes))

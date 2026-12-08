@@ -83,12 +83,26 @@ export function navFor(capabilities: Capability[]): NavItem[] {
       section: "schedule",
       description: "Workshops, showcases, recitals, and registrations.",
     },
+    {
+      href: "/attendance/teachers",
+      label: "Teacher logs",
+      icon: "team",
+      section: "schedule",
+      description: "Instructor attendance, classes taught, substitutes, and leave dates.",
+    },
     can.has("manage_students") && {
       href: "/leads",
       label: "Leads",
       icon: "leads",
       section: "schedule",
       description: "Walk-in, Instagram, WhatsApp, and website enquiries.",
+    },
+    can.has("use_inbox") && {
+      href: "/calls",
+      label: "Calls",
+      icon: "phone",
+      section: "schedule",
+      description: "Click-to-call dialer, outbound campaigns, and call logs.",
     },
     {
       href: "/reports",

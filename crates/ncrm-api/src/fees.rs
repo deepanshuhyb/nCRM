@@ -6,14 +6,15 @@
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::Response;
 use axum::Json;
 use ncrm_core::access::Capability;
 use ncrm_core::db::TenantTx;
 use ncrm_core::fees::{
-    self, BackfillRequest, BackfillResult, Dues, DuesQuery, FeeSettings, FeesSummary, NewCharge,
-    NewPayment, NewPaymentLink, PaymentLink, Payments, PaymentsQuery, RazorpaySettings,
-    RazorpaySettingsEdit, Receipt, ReminderOverview, ReminderSettings, SendReceiptResult,
-    StudentFees, Void, WaiveCharge,
+    self, BackfillRequest, BackfillResult, Dues, DuesQuery, FeeOverviewQuery, FeeOverviewSummary,
+    FeeSettings, FeeStatusFilter, FeesSummary, NewCharge, NewPayment, NewPaymentLink, PaymentLink,
+    Payments, PaymentsQuery, RazorpaySettings, RazorpaySettingsEdit, Receipt, ReminderOverview,
+    ReminderSettings, SendReceiptResult, StudentFees, Void, WaiveCharge,
 };
 use serde::Deserialize;
 
@@ -284,4 +285,61 @@ pub async fn set_reminders(
     let ov = fees::set_reminder_settings(&mut tx, who.actor(), body).await?;
     tx.commit().await?;
     Ok(Json(ov))
+}
+
+/// `GET /fees/overview?month=YYYY-MM&status=all|paid|pending|overdue&branch_id=&q=`
+pub async fn overview(
+    State(state): State<AppState>,
+    who: Staff,
+    Params(query): Params<FeeOverviewQuery>,
+) -> Result<Json<FeeOverviewSummary>, ApiError> {
+    who.require(Capability::ManageFees)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let summary = fees::student_fee_dashboard(&mut tx, who.actor(), query).await?;
+    tx.commit().await?;
+    Ok(Json(summary))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OverviewExportQuery {
+    #[serde(default)]
+    pub month: Option<String>,
+    #[serde(default)]
+    pub status: Option<FeeStatusFilter>,
+    #[serde(default)]
+    pub branch_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// `GET /fees/overview/export?month=&status=&branch_id=&q=&format=csv|xlsx`
+pub async fn export_overview(
+    State(state): State<AppState>,
+    who: Staff,
+    Params(q): Params<OverviewExportQuery>,
+) -> Result<Response, ApiError> {
+    who.require(Capability::ManageFees)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let query = FeeOverviewQuery {
+        month: q.month,
+        status: q.status,
+        branch_id: q.branch_id,
+        q: q.q,
+    };
+    if q.format.as_deref() == Some("xlsx") {
+        let bytes = fees::export_fee_overview_xlsx(&mut tx, who.actor(), query).await?;
+        tx.commit().await?;
+        return Ok(crate::integrations::xlsx_response(
+            "ncrm-fee-recovery.xlsx",
+            bytes,
+        ));
+    }
+    let csv = fees::export_fee_overview_csv(&mut tx, who.actor(), query).await?;
+    tx.commit().await?;
+    Ok(crate::integrations::csv_response(
+        "ncrm-fee-recovery.csv",
+        csv,
+    ))
 }

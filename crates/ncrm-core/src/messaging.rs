@@ -76,10 +76,22 @@ pub enum MessageStatus {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum Channel {
+    Whatsapp,
+    Instagram,
+}
+
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Conversation {
     pub id: Uuid,
-    pub phone: String,
+    pub channel: Channel,
+    pub phone: Option<String>,
+    pub external_user_id: Option<String>,
+    pub external_handle: Option<String>,
+    pub lead_id: Option<Uuid>,
     /// The contact's name from the studio's own records, when the number
     /// is one of theirs.
     pub contact_name: Option<String>,
@@ -136,6 +148,67 @@ pub struct Reply {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct LinkContact {
+    pub phone: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IncomingInstagram {
+    pub sender_ig_id: String,
+    pub message_id: String,
+    pub text: String,
+    pub profile_name: Option<String>,
+    pub external_handle: Option<String>,
+    pub lead_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct QuickReply {
+    pub id: Uuid,
+    pub title: String,
+    pub category: String,
+    pub body: String,
+    pub sort_order: i32,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewQuickReply {
+    pub title: String,
+    #[serde(default = "default_qr_cat")]
+    pub category: String,
+    pub body: String,
+    #[serde(default)]
+    pub sort_order: Option<i32>,
+}
+
+fn default_qr_cat() -> String {
+    "general".into()
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct QuickReplyEdit {
+    pub title: Option<String>,
+    pub category: Option<String>,
+    pub body: Option<String>,
+    pub sort_order: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SendMedia {
+    pub mime_type: String,
+    pub filename: String,
+    pub caption: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EntityMessages {
+    pub threads: Vec<Thread>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Settings {
     /// The studio has a WhatsApp number set.
@@ -153,6 +226,10 @@ pub struct Settings {
     pub has_own_ai_key: bool,
     pub has_studio_waba_token: bool,
     pub meta_token_expired: bool,
+    pub ig_connected: bool,
+    pub ig_account_id: Option<String>,
+    pub ig_username: Option<String>,
+    pub meta_page_id: Option<String>,
     pub waiting: i64,
 }
 
@@ -248,7 +325,8 @@ pub struct TopUpWallet {
 }
 
 const CONVERSATION_SELECT: &str = "
-    SELECT c.id, c.phone, k.name AS contact_name, c.profile_name,
+    SELECT c.id, c.channel, c.phone, c.external_user_id, c.external_handle, c.lead_id,
+           k.name AS contact_name, c.profile_name,
            (SELECT string_agg(s.name, ', ' ORDER BY s.name)
               FROM student_contacts sc
               JOIN students s ON s.org_id = sc.org_id AND s.id = sc.student_id
@@ -276,13 +354,24 @@ const CONVERSATION_SELECT: &str = "
 
 /// Conversations, the ones waiting for a person first, then the newest.
 pub async fn inbox(tx: &mut TenantTx, actor: Actor) -> Result<Vec<Conversation>> {
+    inbox_filtered(tx, actor, None).await
+}
+
+/// Conversations optionally filtered by channel (`whatsapp` | `instagram`).
+pub async fn inbox_filtered(
+    tx: &mut TenantTx,
+    actor: Actor,
+    channel: Option<Channel>,
+) -> Result<Vec<Conversation>> {
     actor.require(Capability::UseInbox)?;
     let rows = sqlx::query_as::<_, Conversation>(sqlx::AssertSqlSafe(format!(
         "{CONVERSATION_SELECT}
+          WHERE ($2::text IS NULL OR c.channel = $2)
           ORDER BY c.needs_staff DESC, c.last_message_at DESC
           LIMIT 200"
     )))
     .bind(REPLY_WINDOW_HOURS as i32)
+    .bind(channel)
     .fetch_all(tx.conn())
     .await?;
     Ok(rows)
@@ -299,13 +388,26 @@ async fn conversation(tx: &mut TenantTx, id: Uuid) -> Result<Conversation> {
     .ok_or(Error::NotFound)
 }
 
-/// One conversation with its messages. Opening it marks it read.
-pub async fn thread(tx: &mut TenantTx, actor: Actor, id: Uuid) -> Result<Thread> {
-    actor.require(Capability::UseInbox)?;
-    sqlx::query("UPDATE conversations SET unread = 0 WHERE id = $1 AND unread > 0")
-        .bind(id)
-        .execute(tx.conn())
-        .await?;
+/// Serialize replies against concurrent bot turns on this conversation and verify the 24h window.
+async fn lock_conversation_for_reply(tx: &mut TenantTx, id: Uuid) -> Result<Conversation> {
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM conversations WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(id)
+            .fetch_optional(tx.conn())
+            .await?;
+    if exists.is_none() {
+        return Err(Error::NotFound);
+    }
+    let c = conversation(tx, id).await?;
+    if !c.can_reply {
+        return Err(Error::Invalid(format!(
+            "They last wrote more than {REPLY_WINDOW_HOURS} hours ago. WhatsApp only delivers a reply within {REPLY_WINDOW_HOURS} hours of their message."
+        )));
+    }
+    Ok(c)
+}
+
+async fn load_thread(tx: &mut TenantTx, id: Uuid) -> Result<Thread> {
     let conversation = conversation(tx, id).await?;
     let mut messages = sqlx::query_as::<_, Message>(
         "SELECT m.id, m.direction, m.author, st.name AS staff_name, m.body, m.status, m.error_code,
@@ -329,22 +431,28 @@ pub async fn thread(tx: &mut TenantTx, actor: Actor, id: Uuid) -> Result<Thread>
     })
 }
 
+/// One conversation with its messages. Opening it marks it read.
+pub async fn thread(tx: &mut TenantTx, actor: Actor, id: Uuid) -> Result<Thread> {
+    actor.require(Capability::UseInbox)?;
+    sqlx::query("UPDATE conversations SET unread = 0 WHERE id = $1 AND unread > 0")
+        .bind(id)
+        .execute(tx.conn())
+        .await?;
+    load_thread(tx, id).await
+}
+
 /// A person on the team replies. The bot goes quiet in this conversation
 /// for `STAFF_TAKEOVER_HOURS`.
 pub async fn reply(tx: &mut TenantTx, actor: Actor, id: Uuid, reply: Reply) -> Result<Thread> {
     actor.require(Capability::UseInbox)?;
     let text = validate::required(&reply.text, 1000, "The message")?;
-    let c = conversation(tx, id).await?;
-    if !c.can_reply {
-        return Err(Error::Invalid(format!(
-            "They last wrote more than {REPLY_WINDOW_HOURS} hours ago. WhatsApp only delivers a reply within {REPLY_WINDOW_HOURS} hours of their message."
-        )));
-    }
+    let _c = lock_conversation_for_reply(tx, id).await?;
     insert_outgoing(tx, id, Author::Staff, Some(actor.staff_id), &text).await?;
     sqlx::query(
         "UPDATE conversations
-            SET needs_staff = false, unread = 0, last_message_at = now(),
-                bot_paused_until = now() + make_interval(hours => $2)
+            SET needs_staff = false, unread = 0,
+                last_message_at = GREATEST(last_message_at, clock_timestamp()),
+                bot_paused_until = clock_timestamp() + make_interval(hours => $2)
           WHERE id = $1",
     )
     .bind(id)
@@ -404,8 +512,8 @@ async fn insert_outgoing_full(
     let id = sqlx::query_scalar(
         "INSERT INTO messages
             (org_id, conversation_id, direction, author, staff_id, body,
-             template, template_language, template_params, status)
-         VALUES ($1, $2, 'out', $3, $4, $5, $6, $7, $8, 'queued')
+             template, template_language, template_params, status, created_at)
+         VALUES ($1, $2, 'out', $3, $4, $5, $6, $7, $8, 'queued', clock_timestamp())
          RETURNING id",
     )
     .bind(tx.org_id())
@@ -437,6 +545,405 @@ pub async fn media_info(
         return Err(Error::NotFound);
     };
     Ok((media_id, mime, filename))
+}
+
+const ALLOWED_OUTBOUND_MIME: &[&str] = &[
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "application/pdf",
+    "audio/mpeg",
+    "audio/ogg",
+    "video/mp4",
+];
+pub const MAX_OUTBOUND_MEDIA_BYTES: usize = 2 * 1024 * 1024;
+
+fn clean_media_filename(raw: &str, mime: &str) -> String {
+    let base = std::path::Path::new(raw.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let safe: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+        .take(120)
+        .collect();
+    let trimmed = safe.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    match mime {
+        "image/png" => "image.png",
+        "image/jpeg" => "image.jpg",
+        "image/webp" => "image.webp",
+        "application/pdf" => "document.pdf",
+        "audio/mpeg" => "audio.mp3",
+        "audio/ogg" => "audio.ogg",
+        "video/mp4" => "video.mp4",
+        _ => "attachment.bin",
+    }
+    .into()
+}
+
+/// Queue an outbound attachment (`image/*`, `application/pdf`, audio/mp4 <= 2 MiB)
+/// within the 24-hour conversation window.
+pub async fn send_media(
+    tx: &mut TenantTx,
+    actor: Actor,
+    id: Uuid,
+    media: SendMedia,
+) -> Result<Thread> {
+    actor.require(Capability::UseInbox)?;
+    let mime = media
+        .mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !ALLOWED_OUTBOUND_MIME.contains(&mime.as_str()) {
+        return Err(Error::Invalid(
+            "Allowed attachments: JPEG, PNG, WebP images, PDF, MP3/OGG audio, or MP4 video.".into(),
+        ));
+    }
+    if media.bytes.is_empty() || media.bytes.len() > MAX_OUTBOUND_MEDIA_BYTES {
+        return Err(Error::Invalid(
+            "Attachment must be between 1 byte and 2 MB.".into(),
+        ));
+    }
+    let filename = clean_media_filename(&media.filename, &mime);
+    let _c = lock_conversation_for_reply(tx, id).await?;
+    let body = match validate::optional(media.caption, 1000, "Caption")? {
+        Some(cap) => cap,
+        None => format!("Attachment: {filename}"),
+    };
+    let msg_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO messages
+            (org_id, conversation_id, direction, author, staff_id, body,
+             media_id, media_mime, media_filename, status, created_at)
+         VALUES ($1, $2, 'out', 'staff', $3, $4, $5, $6, $7, 'queued', clock_timestamp())
+         RETURNING id",
+    )
+    .bind(tx.org_id())
+    .bind(id)
+    .bind(actor.staff_id)
+    .bind(&body)
+    .bind(format!("test-media-{}", Uuid::new_v4().simple()))
+    .bind(&mime)
+    .bind(&filename)
+    .fetch_one(tx.conn())
+    .await?;
+    sqlx::query(
+        "INSERT INTO outbound_media_blobs (message_id, org_id, bytes)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(msg_id)
+    .bind(tx.org_id())
+    .bind(&media.bytes)
+    .execute(tx.conn())
+    .await?;
+    sqlx::query(
+        "UPDATE conversations
+            SET needs_staff = false, unread = 0,
+                last_message_at = GREATEST(last_message_at, clock_timestamp()),
+                bot_paused_until = clock_timestamp() + make_interval(hours => $2)
+          WHERE id = $1",
+    )
+    .bind(id)
+    .bind(STAFF_TAKEOVER_HOURS as i32)
+    .execute(tx.conn())
+    .await?;
+    thread(tx, actor, id).await
+}
+
+/// Fetch locally cached outbound media bytes (used by TestMode preview/download).
+pub async fn local_media_blob(
+    tx: &mut TenantTx,
+    actor: Actor,
+    message_id: Uuid,
+) -> Result<Option<Vec<u8>>> {
+    actor.require(Capability::UseInbox)?;
+    let bytes: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT bytes FROM outbound_media_blobs WHERE message_id = $1")
+            .bind(message_id)
+            .fetch_optional(tx.conn())
+            .await?;
+    Ok(bytes)
+}
+
+// --------------------------------------------------------- saved quick replies
+
+fn check_qr_category(raw: &str) -> Result<String> {
+    let cat = raw.trim().to_ascii_lowercase();
+    if matches!(cat.as_str(), "fees" | "trial" | "schedule" | "general") {
+        Ok(cat)
+    } else {
+        Err(Error::Invalid(
+            "Choose fees, trial, schedule, or general.".into(),
+        ))
+    }
+}
+
+pub async fn list_quick_replies(tx: &mut TenantTx, actor: Actor) -> Result<Vec<QuickReply>> {
+    actor.require(Capability::UseInbox)?;
+    let rows = sqlx::query_as::<_, QuickReply>(
+        "SELECT id, title, category, body, sort_order, created_at
+           FROM quick_replies
+          ORDER BY sort_order, lower(title), created_at",
+    )
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
+pub async fn create_quick_reply(
+    tx: &mut TenantTx,
+    actor: Actor,
+    new: NewQuickReply,
+) -> Result<QuickReply> {
+    actor.require(Capability::ManageMessaging)?;
+    let title = validate::required(&new.title, 80, "Quick reply title")?;
+    let category = check_qr_category(&new.category)?;
+    let body = validate::required(&new.body, 1000, "Quick reply text")?;
+    let sort_order = new.sort_order.unwrap_or(0);
+    let row = sqlx::query_as::<_, QuickReply>(
+        "INSERT INTO quick_replies (org_id, title, category, body, sort_order)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, title, category, body, sort_order, created_at",
+    )
+    .bind(tx.org_id())
+    .bind(&title)
+    .bind(&category)
+    .bind(&body)
+    .bind(sort_order)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(row)
+}
+
+pub async fn update_quick_reply(
+    tx: &mut TenantTx,
+    actor: Actor,
+    id: Uuid,
+    edit: QuickReplyEdit,
+) -> Result<QuickReply> {
+    actor.require(Capability::ManageMessaging)?;
+    let existing = sqlx::query_as::<_, QuickReply>(
+        "SELECT id, title, category, body, sort_order, created_at FROM quick_replies WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or(Error::NotFound)?;
+
+    let title = match edit.title {
+        Some(t) => validate::required(&t, 80, "Quick reply title")?,
+        None => existing.title,
+    };
+    let category = match edit.category {
+        Some(c) => check_qr_category(&c)?,
+        None => existing.category,
+    };
+    let body = match edit.body {
+        Some(b) => validate::required(&b, 1000, "Quick reply text")?,
+        None => existing.body,
+    };
+    let sort_order = edit.sort_order.unwrap_or(existing.sort_order);
+    let updated = sqlx::query_as::<_, QuickReply>(
+        "UPDATE quick_replies
+            SET title = $2, category = $3, body = $4, sort_order = $5, updated_at = now()
+          WHERE id = $1
+         RETURNING id, title, category, body, sort_order, created_at",
+    )
+    .bind(id)
+    .bind(&title)
+    .bind(&category)
+    .bind(&body)
+    .bind(sort_order)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(updated)
+}
+
+pub async fn delete_quick_reply(tx: &mut TenantTx, actor: Actor, id: Uuid) -> Result<()> {
+    actor.require(Capability::ManageMessaging)?;
+    let done = sqlx::query("DELETE FROM quick_replies WHERE id = $1")
+        .bind(id)
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
+    if done == 0 {
+        return Err(Error::NotFound);
+    }
+    Ok(())
+}
+
+/// Starter quick-reply templates seeded when a new studio is provisioned.
+pub(crate) async fn seed_default_quick_replies(tx: &mut TenantTx) -> Result<()> {
+    let existing: i64 = sqlx::query_scalar("SELECT count(*) FROM quick_replies")
+        .fetch_one(tx.conn())
+        .await?;
+    if existing > 0 {
+        return Ok(());
+    }
+    let defaults = [
+        (
+            "Fee Structure & Plans",
+            "fees",
+            "Hi {{name}}, thank you for reaching out to {{studio}}! Our monthly batch fees & class packs vary by style and branch. Reply with your preferred dance style or book a trial via {{inquiry_url}} and our team will share exact plans.",
+            1,
+        ),
+        (
+            "Book a Trial Class",
+            "trial",
+            "Hi {{name}}, we'd love to welcome you for a trial class at {{studio}}! Please share your preferred branch, dance style, and convenient time slot — or book directly at {{inquiry_url}}.",
+            2,
+        ),
+        (
+            "Fee Payment Reminder",
+            "fees",
+            "Hi {{name}}, gentle reminder from {{studio}} regarding the upcoming fee due. You can pay via UPI, card, or cash at the front desk. Let us know if you need a payment link!",
+            3,
+        ),
+        (
+            "Studio Timings & Location",
+            "schedule",
+            "Hi {{name}}, our classes run across morning & evening batches at {{studio}}. Share your age group and dance style so we can suggest the best batch timing!",
+            4,
+        ),
+    ];
+    for (title, cat, body, order) in defaults {
+        sqlx::query(
+            "INSERT INTO quick_replies (org_id, title, category, body, sort_order)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(tx.org_id())
+        .bind(title)
+        .bind(cat)
+        .bind(body)
+        .bind(order)
+        .execute(tx.conn())
+        .await?;
+    }
+    Ok(())
+}
+
+/// Centralized communication log across all linked contacts and converted IG leads for one student.
+pub async fn student_messages(
+    tx: &mut TenantTx,
+    actor: Actor,
+    student_id: Uuid,
+) -> Result<EntityMessages> {
+    actor.require(Capability::ManageStudents)?;
+    actor.require(Capability::UseInbox)?;
+    let exists: bool = sqlx::query_scalar("SELECT exists(SELECT 1 FROM students WHERE id = $1)")
+        .bind(student_id)
+        .fetch_one(tx.conn())
+        .await?;
+    if !exists {
+        return Err(Error::NotFound);
+    }
+    let conv_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT c.id
+           FROM conversations c
+          WHERE c.phone IN (
+              SELECT k.phone
+                FROM student_contacts sc
+                JOIN contacts k ON k.org_id = sc.org_id AND k.id = sc.contact_id
+               WHERE sc.student_id = $1
+          )
+             OR c.lead_id IN (
+              SELECT l.id FROM studio_leads l WHERE l.converted_student_id = $1
+          )",
+    )
+    .bind(student_id)
+    .fetch_all(tx.conn())
+    .await?;
+    let mut threads = Vec::with_capacity(conv_ids.len());
+    for cid in conv_ids {
+        threads.push(load_thread(tx, cid).await?);
+    }
+    threads.sort_by(|a, b| {
+        b.conversation
+            .last_message_at
+            .cmp(&a.conversation.last_message_at)
+    });
+    Ok(EntityMessages { threads })
+}
+
+/// Centralized communication log for one lead (matched by lead link or normalized phone).
+pub async fn lead_messages(
+    tx: &mut TenantTx,
+    actor: Actor,
+    lead_id: Uuid,
+) -> Result<EntityMessages> {
+    actor.require(Capability::UseInbox)?;
+    let row_opt: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT phone, ig_user_id FROM studio_leads WHERE id = $1")
+            .bind(lead_id)
+            .fetch_optional(tx.conn())
+            .await?;
+    let Some((maybe_phone, maybe_ig)) = row_opt else {
+        return Err(Error::NotFound);
+    };
+    let norm_phone = maybe_phone
+        .as_deref()
+        .and_then(|p| phone::normalize(p).ok());
+    let conv_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id
+           FROM conversations
+          WHERE lead_id = $1
+             OR ($2::text IS NOT NULL AND phone = $2)
+             OR ($3::text IS NOT NULL AND channel = 'instagram' AND external_user_id = $3)
+          ORDER BY last_message_at DESC",
+    )
+    .bind(lead_id)
+    .bind(norm_phone.as_deref())
+    .bind(maybe_ig.as_deref())
+    .fetch_all(tx.conn())
+    .await?;
+    let mut threads = Vec::with_capacity(conv_ids.len());
+    for cid in conv_ids {
+        threads.push(load_thread(tx, cid).await?);
+    }
+    Ok(EntityMessages { threads })
+}
+
+/// Associate an E.164 contact phone number onto an omnichannel/Instagram conversation.
+pub async fn link_conversation_contact(
+    tx: &mut TenantTx,
+    actor: Actor,
+    conversation_id: Uuid,
+    req: LinkContact,
+) -> Result<Thread> {
+    actor.require(Capability::UseInbox)?;
+    let conv = conversation(tx, conversation_id).await?;
+    let norm_phone = phone::normalize(&req.phone)?;
+
+    if conv.channel == Channel::Whatsapp && conv.phone.as_deref() != Some(norm_phone.as_str()) {
+        return Err(Error::Invalid(
+            "WhatsApp conversations are already keyed by their phone number.".into(),
+        ));
+    }
+
+    sqlx::query("UPDATE conversations SET phone = $2 WHERE id = $1")
+        .bind(conversation_id)
+        .bind(norm_phone.as_str())
+        .execute(tx.conn())
+        .await?;
+
+    if let Some(lid) = conv.lead_id {
+        sqlx::query(
+            "UPDATE studio_leads SET phone = coalesce(phone, $2), updated_at = now()
+              WHERE id = $1",
+        )
+        .bind(lid)
+        .bind(norm_phone.as_str())
+        .execute(tx.conn())
+        .await?;
+    }
+
+    load_thread(tx, conversation_id).await
 }
 
 // --------------------------------------------------------- approved templates
@@ -581,9 +1088,9 @@ pub async fn start_conversation(
     }
     let rendered = render_template_body(&tpl.body, tpl.param_count, &req.params)?;
     let conv_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO conversations (org_id, phone, bot_paused_until, last_message_at)
-         VALUES ($1, $2, now() + make_interval(hours => $3), now())
-         ON CONFLICT (org_id, phone) DO UPDATE
+        "INSERT INTO conversations (org_id, channel, phone, bot_paused_until, last_message_at)
+         VALUES ($1, 'whatsapp', $2, now() + make_interval(hours => $3), now())
+         ON CONFLICT (org_id, phone) WHERE channel = 'whatsapp' AND phone IS NOT NULL DO UPDATE
             SET bot_paused_until = now() + make_interval(hours => $3),
                 last_message_at = now(),
                 needs_staff = false
@@ -617,7 +1124,12 @@ pub async fn send_template_in_thread(
     req: SendTemplate,
 ) -> Result<Thread> {
     actor.require(Capability::UseInbox)?;
-    let _ = conversation(tx, conversation_id).await?;
+    let conv = conversation(tx, conversation_id).await?;
+    if conv.channel != Channel::Whatsapp {
+        return Err(Error::Invalid(
+            "Approved WhatsApp templates can only be sent on WhatsApp threads.".into(),
+        ));
+    }
     let tpl = sqlx::query_as::<_, WaTemplate>(
         "SELECT id, name, language, category, body, param_count, approved, created_at
            FROM wa_templates WHERE id = $1",
@@ -703,7 +1215,7 @@ pub(crate) async fn can_reply_in_window(tx: &mut TenantTx, phone_str: &str) -> R
     let formatted = phone::normalize(phone_str)?;
     let ok: Option<bool> = sqlx::query_scalar(
         "SELECT coalesce(last_inbound_at > now() - make_interval(hours => $2), false)
-           FROM conversations WHERE phone = $1",
+           FROM conversations WHERE channel = 'whatsapp' AND phone = $1",
     )
     .bind(formatted.as_str())
     .bind(REPLY_WINDOW_HOURS as i32)
@@ -726,9 +1238,9 @@ pub(crate) async fn queue_for_phone(
 ) -> Result<(Uuid, Uuid)> {
     let formatted = phone::normalize(phone_str)?;
     let conv_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO conversations (org_id, phone, last_message_at, needs_staff)
-         VALUES ($1, $2, now(), $3)
-         ON CONFLICT (org_id, phone) DO UPDATE
+        "INSERT INTO conversations (org_id, channel, phone, last_message_at, needs_staff)
+         VALUES ($1, 'whatsapp', $2, now(), $3)
+         ON CONFLICT (org_id, phone) WHERE channel = 'whatsapp' AND phone IS NOT NULL DO UPDATE
             SET last_message_at = now(),
                 needs_staff = conversations.needs_staff OR EXCLUDED.needs_staff
          RETURNING id",
@@ -864,6 +1376,9 @@ pub async fn top_up_wallet(
 struct SettingsRow {
     wa_phone_number_id: Option<String>,
     wa_display_phone: Option<String>,
+    ig_account_id: Option<String>,
+    ig_username: Option<String>,
+    meta_page_id: Option<String>,
     bot_mode: BotMode,
     ai_provider: String,
     ai_model: Option<String>,
@@ -880,8 +1395,8 @@ pub async fn settings(
 ) -> Result<Settings> {
     actor.require(Capability::UseInbox)?;
     let row = sqlx::query_as::<_, SettingsRow>(
-        "SELECT wa_phone_number_id, wa_display_phone, bot_mode,
-                ai_provider, ai_model, ai_base_url,
+        "SELECT wa_phone_number_id, wa_display_phone, ig_account_id, ig_username, meta_page_id,
+                bot_mode, ai_provider, ai_model, ai_base_url,
                 (ai_api_key_enc IS NOT NULL) AS has_own_key,
                 (wa_access_token_encrypted IS NOT NULL) AS has_studio_waba_token
            FROM organizations WHERE id = $1",
@@ -921,6 +1436,10 @@ pub async fn settings(
         has_own_ai_key: row.has_own_key,
         has_studio_waba_token: row.has_studio_waba_token,
         meta_token_expired: latest_out_error == Some(190),
+        ig_connected: row.ig_account_id.is_some() || row.meta_page_id.is_some(),
+        ig_account_id: row.ig_account_id,
+        ig_username: row.ig_username,
+        meta_page_id: row.meta_page_id,
         waiting,
     })
 }
@@ -1139,12 +1658,28 @@ pub async fn studio_for_number(pool: &PgPool, phone_number_id: &str) -> Result<O
     Ok(id)
 }
 
-/// Store an incoming message. Safe to call twice with the same message.
+/// Resolve which studio owns an Instagram Business / Meta Page ID. Cross-studio
+/// lookup running outside tenant scope (returns `org_id` only).
+pub async fn studio_for_instagram(pool: &PgPool, recipient_id: &str) -> Result<Option<Uuid>> {
+    let clean = recipient_id.trim();
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    let id = sqlx::query_scalar(
+        "SELECT id FROM organizations WHERE ig_account_id = $1 OR meta_page_id = $1 LIMIT 1",
+    )
+    .bind(clean)
+    .fetch_optional(pool)
+    .await?;
+    Ok(id)
+}
+
+/// Store an incoming WhatsApp message. Safe to call twice with the same message.
 pub async fn receive(tx: &mut TenantTx, incoming: &Incoming) -> Result<Received> {
     receive_incoming(tx, incoming, None).await
 }
 
-/// Store an incoming message and optional inbound Meta media metadata.
+/// Store an incoming WhatsApp message and optional inbound Meta media metadata.
 pub async fn receive_incoming(
     tx: &mut TenantTx,
     incoming: &Incoming,
@@ -1162,9 +1697,10 @@ pub async fn receive_incoming(
         .map(|n| n.chars().take(120).collect::<String>())
         .filter(|n| !n.trim().is_empty());
     let (conversation_id, first_contact): (Uuid, bool) = sqlx::query_as(
-        "INSERT INTO conversations (org_id, phone, profile_name)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (org_id, phone) DO UPDATE SET profile_name = coalesce(EXCLUDED.profile_name, conversations.profile_name)
+        "INSERT INTO conversations (org_id, channel, phone, profile_name)
+         VALUES ($1, 'whatsapp', $2, $3)
+         ON CONFLICT (org_id, phone) WHERE channel = 'whatsapp' AND phone IS NOT NULL
+         DO UPDATE SET profile_name = coalesce(EXCLUDED.profile_name, conversations.profile_name)
          RETURNING id, (xmax = 0)",
     )
     .bind(tx.org_id())
@@ -1175,14 +1711,96 @@ pub async fn receive_incoming(
     let inserted = sqlx::query(
         "INSERT INTO messages
             (org_id, conversation_id, direction, author, body, status, wa_message_id,
-             media_id, media_mime, media_filename)
-         VALUES ($1, $2, 'in', 'contact', $3, 'received', $4, $5, $6, $7)
+             media_id, media_mime, media_filename, created_at)
+         VALUES ($1, $2, 'in', 'contact', $3, 'received', $4, $5, $6, $7, clock_timestamp())
          ON CONFLICT (org_id, wa_message_id) WHERE wa_message_id IS NOT NULL DO NOTHING",
     )
     .bind(tx.org_id())
     .bind(conversation_id)
     .bind(&text)
     .bind(&incoming.wa_message_id)
+    .bind(media.map(|m| m.wa_media_id.as_str()))
+    .bind(media.and_then(|m| m.mime_type.as_deref()))
+    .bind(media.and_then(|m| m.filename.as_deref()))
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    if inserted == 1 {
+        sqlx::query(
+            "UPDATE conversations
+                SET last_message_at = now(), last_inbound_at = now(), unread = unread + 1
+              WHERE id = $1",
+        )
+        .bind(conversation_id)
+        .execute(tx.conn())
+        .await?;
+    }
+    Ok(Received {
+        conversation_id,
+        new: inserted == 1,
+        first_contact,
+    })
+}
+
+/// Store an incoming Instagram Direct Message idempotently by `sender_ig_id` and `message_id`.
+pub async fn receive_instagram_incoming(
+    tx: &mut TenantTx,
+    incoming: &IncomingInstagram,
+    media: Option<&InboundMedia>,
+) -> Result<Received> {
+    let ext_user = validate::required(&incoming.sender_ig_id, 128, "Instagram user ID")?;
+    let mid = validate::required(&incoming.message_id, 200, "Message ID")?;
+    let text: String = incoming.text.chars().take(4096).collect();
+    let text = if text.trim().is_empty() {
+        "(empty message)".to_string()
+    } else {
+        text
+    };
+    let name = incoming
+        .profile_name
+        .as_deref()
+        .map(|n| n.chars().take(120).collect::<String>())
+        .filter(|n| !n.trim().is_empty());
+    let handle = incoming
+        .external_handle
+        .as_deref()
+        .map(|h| {
+            h.trim_start_matches('@')
+                .chars()
+                .take(128)
+                .collect::<String>()
+        })
+        .filter(|h| !h.trim().is_empty());
+    let (conversation_id, first_contact): (Uuid, bool) = sqlx::query_as(
+        "INSERT INTO conversations
+            (org_id, channel, external_user_id, external_handle, profile_name, lead_id)
+         VALUES ($1, 'instagram', $2, $3, $4, $5)
+         ON CONFLICT (org_id, external_user_id) WHERE channel = 'instagram' AND external_user_id IS NOT NULL
+         DO UPDATE SET
+            external_handle = coalesce(EXCLUDED.external_handle, conversations.external_handle),
+            profile_name = coalesce(EXCLUDED.profile_name, conversations.profile_name),
+            lead_id = coalesce(conversations.lead_id, EXCLUDED.lead_id)
+         RETURNING id, (xmax = 0)",
+    )
+    .bind(tx.org_id())
+    .bind(&ext_user)
+    .bind(&handle)
+    .bind(&name)
+    .bind(incoming.lead_id)
+    .fetch_one(tx.conn())
+    .await?;
+
+    let inserted = sqlx::query(
+        "INSERT INTO messages
+            (org_id, conversation_id, direction, author, body, status, wa_message_id,
+             media_id, media_mime, media_filename, created_at)
+         VALUES ($1, $2, 'in', 'contact', $3, 'received', $4, $5, $6, $7, clock_timestamp())
+         ON CONFLICT (org_id, wa_message_id) WHERE wa_message_id IS NOT NULL DO NOTHING",
+    )
+    .bind(tx.org_id())
+    .bind(conversation_id)
+    .bind(&text)
+    .bind(&mid)
     .bind(media.map(|m| m.wa_media_id.as_str()))
     .bind(media.and_then(|m| m.mime_type.as_deref()))
     .bind(media.and_then(|m| m.filename.as_deref()))
@@ -1213,7 +1831,8 @@ pub async fn bot_may_answer(tx: &mut TenantTx, conversation_id: Uuid) -> Result<
     }
     let ok: bool = sqlx::query_scalar(
         "SELECT NOT needs_staff AND coalesce(bot_paused_until <= now(), true)
-           FROM conversations WHERE id = $1",
+           FROM conversations WHERE id = $1
+            FOR NO KEY UPDATE",
     )
     .bind(conversation_id)
     .fetch_one(tx.conn())
@@ -1234,7 +1853,10 @@ pub async fn bot_says(
         insert_outgoing(tx, conversation_id, Author::Bot, None, &text).await?;
     }
     sqlx::query(
-        "UPDATE conversations SET last_message_at = now(), needs_staff = needs_staff OR $2 WHERE id = $1",
+        "UPDATE conversations
+            SET last_message_at = GREATEST(last_message_at, clock_timestamp()),
+                needs_staff = needs_staff OR $2
+          WHERE id = $1",
     )
     .bind(conversation_id)
     .bind(needs_staff)
@@ -1274,12 +1896,23 @@ pub async fn delivery_report(
 #[derive(Debug, sqlx::FromRow)]
 struct Outgoing {
     id: Uuid,
-    phone: String,
+    channel: Channel,
+    phone: Option<String>,
+    external_user_id: Option<String>,
     body: String,
     template: Option<String>,
     template_language: Option<String>,
     template_params: Option<serde_json::Value>,
+    media_mime: Option<String>,
+    media_filename: Option<String>,
     attempts: i16,
+}
+
+#[derive(sqlx::FromRow)]
+struct ChannelCredentials {
+    wa_phone_number_id: Option<String>,
+    ig_account_id: Option<String>,
+    meta_page_id: Option<String>,
 }
 
 /// What one sending pass did for one studio.
@@ -1313,17 +1946,28 @@ pub async fn send_queued_with_key(
     if !crate::billing::is_active(&mut tx).await? {
         return Ok(Sent::default());
     }
-    let (from, studio_token): (Option<String>, Option<String>) = {
-        let from: Option<String> =
-            sqlx::query_scalar("SELECT wa_phone_number_id FROM organizations WHERE id = $1")
-                .bind(org_id)
-                .fetch_one(tx.conn())
-                .await?;
-        let tok = match encryption_key {
+    let (from, ig_from, studio_token, ig_token) = {
+        let row: ChannelCredentials = sqlx::query_as(
+            "SELECT wa_phone_number_id, ig_account_id, meta_page_id
+               FROM organizations WHERE id = $1",
+        )
+        .bind(org_id)
+        .fetch_one(tx.conn())
+        .await?;
+        let wa_tok = match encryption_key {
             Some(key) => crate::orgs::decrypted_waba_token(&mut tx, key).await?,
             None => None,
         };
-        (from, tok)
+        let ig_tok = match encryption_key {
+            Some(key) => crate::orgs::decrypted_ig_token(&mut tx, key).await?,
+            None => None,
+        };
+        (
+            row.wa_phone_number_id,
+            row.ig_account_id.or(row.meta_page_id),
+            wa_tok,
+            ig_tok,
+        )
     };
     let batch = sqlx::query_as::<_, Outgoing>(
         "UPDATE messages m
@@ -1337,7 +1981,8 @@ pub async fn send_queued_with_key(
                ORDER BY created_at
                LIMIT 20
                FOR UPDATE SKIP LOCKED)
-         RETURNING m.id, c.phone, m.body, m.template, m.template_language, m.template_params, m.attempts",
+         RETURNING m.id, c.channel, c.phone, c.external_user_id, m.body, m.template,
+                   m.template_language, m.template_params, m.media_mime, m.media_filename, m.attempts",
     )
     .fetch_all(tx.conn())
     .await?;
@@ -1367,8 +2012,8 @@ pub async fn send_queued_with_key(
         }
         rtx.commit().await?;
 
-        let outcome = match (sender, &from) {
-            (MessageSender::Test, _) => {
+        let outcome = match (message.channel, sender) {
+            (Channel::Whatsapp, MessageSender::Test) => {
                 // Test mode: nothing leaves the server. The line says
                 // that something would have gone out, not what or to
                 // whom: test mode is also what a real deployment runs
@@ -1377,6 +2022,8 @@ pub async fn send_queued_with_key(
                 // message itself.
                 let tail: String = message
                     .phone
+                    .as_deref()
+                    .unwrap_or("")
                     .chars()
                     .rev()
                     .take(2)
@@ -1390,42 +2037,119 @@ pub async fn send_queued_with_key(
                 );
                 Ok(format!("test-{}", message.id))
             }
-            (MessageSender::Cloud(_), None) => Err(SendError::Refused {
-                status: 0,
-                code: None,
-            }),
-            (MessageSender::Cloud(base_client), Some(from)) => {
-                let client = match studio_token.as_deref() {
-                    Some(tok) => base_client.with_token(tok),
-                    None => base_client.clone(),
-                };
-                match &message.template {
-                    Some(template) => {
-                        let params: Vec<String> = message
-                            .template_params
-                            .as_ref()
-                            .and_then(|v| serde_json::from_value(v.clone()).ok())
-                            .unwrap_or_default();
-                        match message.template_language.as_deref() {
-                            Some(lang) => {
-                                client
-                                    .send_template_lang(
-                                        from,
-                                        &message.phone,
-                                        template,
-                                        lang,
-                                        &params,
-                                    )
-                                    .await
+            (Channel::Instagram, MessageSender::Test) => {
+                eprintln!(
+                    "[ncrm test mode] an Instagram DM was not really sent ({} characters). See it in the inbox.",
+                    message.body.chars().count()
+                );
+                Ok(format!("ig-test-{}", message.id))
+            }
+            (Channel::Instagram, MessageSender::Cloud(base_client)) => {
+                match (&ig_from, &message.external_user_id) {
+                    (Some(sender_id), Some(recipient_id)) => {
+                        let tok = ig_token.as_deref().unwrap_or_else(|| base_client.token());
+                        crate::instagram::send_dm(
+                            base_client.http(),
+                            base_client.api_base(),
+                            tok,
+                            sender_id,
+                            recipient_id,
+                            &message.body,
+                        )
+                        .await
+                    }
+                    _ => Err(SendError::Refused {
+                        status: 0,
+                        code: None,
+                    }),
+                }
+            }
+            (Channel::Whatsapp, MessageSender::Cloud(base_client)) => {
+                match (&from, &message.phone) {
+                    (Some(from), Some(phone)) => {
+                        let client = match studio_token.as_deref() {
+                            Some(tok) => base_client.with_token(tok),
+                            None => base_client.clone(),
+                        };
+                        if let Some(ref mime) = message.media_mime {
+                            let mut mtx = TenantTx::begin(pool, org_id).await?;
+                            let blob: Option<Vec<u8>> = sqlx::query_scalar(
+                                "SELECT bytes FROM outbound_media_blobs WHERE message_id = $1",
+                            )
+                            .bind(message.id)
+                            .fetch_optional(mtx.conn())
+                            .await?;
+                            mtx.commit().await?;
+                            if let Some(bytes) = blob {
+                                let fname =
+                                    message.media_filename.as_deref().unwrap_or("attachment");
+                                let kind = if mime.starts_with("image/") {
+                                    "image"
+                                } else if mime.starts_with("audio/") {
+                                    "audio"
+                                } else if mime.starts_with("video/") {
+                                    "video"
+                                } else {
+                                    "document"
+                                };
+                                match client.upload_media(from, mime, fname, &bytes).await {
+                                    Ok(uploaded_id) => {
+                                        let mut utx = TenantTx::begin(pool, org_id).await?;
+                                        sqlx::query(
+                                            "UPDATE messages SET media_id = $2 WHERE id = $1",
+                                        )
+                                        .bind(message.id)
+                                        .bind(&uploaded_id)
+                                        .execute(utx.conn())
+                                        .await?;
+                                        utx.commit().await?;
+                                        client
+                                            .send_media(
+                                                from,
+                                                phone,
+                                                kind,
+                                                &uploaded_id,
+                                                Some(&message.body),
+                                                message.media_filename.as_deref(),
+                                            )
+                                            .await
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            } else {
+                                client.send_text(from, phone, &message.body).await
                             }
-                            None => {
-                                client
-                                    .send_template(from, &message.phone, template, &params)
-                                    .await
+                        } else {
+                            match &message.template {
+                                Some(template) => {
+                                    let params: Vec<String> = message
+                                        .template_params
+                                        .as_ref()
+                                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                        .unwrap_or_default();
+                                    match message.template_language.as_deref() {
+                                        Some(lang) => {
+                                            client
+                                                .send_template_lang(
+                                                    from, phone, template, lang, &params,
+                                                )
+                                                .await
+                                        }
+                                        None => {
+                                            client
+                                                .send_template(from, phone, template, &params)
+                                                .await
+                                        }
+                                    }
+                                }
+                                None => client.send_text(from, phone, &message.body).await,
                             }
                         }
                     }
-                    None => client.send_text(from, &message.phone, &message.body).await,
+                    _ => Err(SendError::Refused {
+                        status: 0,
+                        code: None,
+                    }),
                 }
             }
         };

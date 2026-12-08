@@ -649,3 +649,99 @@ async fn dues_query_filters_and_role_guards(pool: PgPool) {
         .await;
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn phase_c_fees_overview_and_export_api(pool: PgPool) {
+    let alpha = studio(&pool, "alpha-ov").await;
+    for (phone, role) in [
+        (OWNER, StaffRole::Owner),
+        (DESK, StaffRole::FrontDesk),
+        (TEACHER, StaffRole::Instructor),
+    ] {
+        hire(&pool, &alpha, phone, role).await;
+    }
+    let app = TestApp::new(pool.clone());
+    let desk = app.sign_in(DESK).await.1;
+    let teacher = app.sign_in(TEACHER).await.1;
+
+    let priya_id = app
+        .call(
+            Method::POST,
+            "/students",
+            Some(json!({ "name": "Priya Kapoor" })),
+            Some(&desk),
+        )
+        .await
+        .json["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let asha_id = app
+        .call(
+            Method::POST,
+            "/students",
+            Some(json!({ "name": "Asha Paid" })),
+            Some(&desk),
+        )
+        .await
+        .json["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.call(
+        Method::POST,
+        &format!("/students/{priya_id}/charges"),
+        Some(json!({ "description": "Monthly Fee", "amount_paise": 250000 })),
+        Some(&desk),
+    )
+    .await;
+
+    let all_ov = app
+        .call(Method::GET, "/fees/overview", None, Some(&desk))
+        .await;
+    assert_eq!(all_ov.status, StatusCode::OK, "{:?}", all_ov.json);
+    assert!(all_ov.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["student_id"] == priya_id && r["status"] != "paid"));
+
+    let paid_ov = app
+        .call(Method::GET, "/fees/overview?status=paid", None, Some(&desk))
+        .await;
+    assert_eq!(paid_ov.status, StatusCode::OK);
+    assert!(paid_ov.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["student_id"] == asha_id && r["status"] == "paid"));
+
+    let bad_month = app
+        .call(
+            Method::GET,
+            "/fees/overview?month=2026-13",
+            None,
+            Some(&desk),
+        )
+        .await;
+    assert_eq!(bad_month.status, StatusCode::BAD_REQUEST);
+
+    let instr_ov = app
+        .call(Method::GET, "/fees/overview", None, Some(&teacher))
+        .await;
+    assert_eq!(instr_ov.status, StatusCode::FORBIDDEN);
+
+    let ov_xlsx = app
+        .call(
+            Method::GET,
+            "/fees/overview/export?format=xlsx",
+            None,
+            Some(&desk),
+        )
+        .await;
+    assert_eq!(ov_xlsx.status, StatusCode::OK);
+    assert!(ov_xlsx
+        .header("content-type")
+        .unwrap_or("")
+        .contains("spreadsheetml"));
+}

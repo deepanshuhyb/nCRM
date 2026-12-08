@@ -9,7 +9,7 @@ use ncrm_core::db::{TenantTx, MIGRATOR};
 use ncrm_core::enrollments::{self, NewEnrollment};
 use ncrm_core::fees::{self, NewCharge, NewPayment, PaymentMethod, Void};
 use ncrm_core::orgs::{self, NewOrganization, Organization};
-use ncrm_core::reports::{self, AttendanceQuery};
+use ncrm_core::reports::{self, AttendanceQuery, RangeQuery};
 use ncrm_core::staff::{self, NewStaff, Staff, StaffRole};
 use ncrm_core::students::{self, NewStudent, StudentEdit, StudentStatus};
 use ncrm_core::Error;
@@ -120,6 +120,8 @@ async fn world(pool: &PgPool, slug: &str) -> World {
             me,
             NewStudent {
                 name: name.into(),
+                email: None,
+                society: None,
                 date_of_birth: None,
                 branch_id: None,
                 notes: None,
@@ -276,6 +278,8 @@ async fn joining_and_leaving_are_counted_by_month(pool: PgPool) {
     let owner = actor(&w.owner);
     let edit = |status| StudentEdit {
         name: "Bela".into(),
+        email: None,
+        society: None,
         date_of_birth: None,
         branch_id: None,
         status,
@@ -581,6 +585,7 @@ async fn daily_rollup_tables_stay_identical_to_live_queries_and_isolate_studios(
         RangeQuery {
             from: Some(w.today - Duration::days(7)),
             to: Some(w.today),
+            ..RangeQuery::default()
         },
     )
     .await
@@ -600,6 +605,7 @@ async fn daily_rollup_tables_stay_identical_to_live_queries_and_isolate_studios(
         RangeQuery {
             from: Some(w.today - Duration::days(7)),
             to: Some(w.today),
+            ..RangeQuery::default()
         },
     )
     .await
@@ -612,6 +618,7 @@ async fn daily_rollup_tables_stay_identical_to_live_queries_and_isolate_studios(
         RangeQuery {
             from: Some(w.today - Duration::days(7)),
             to: Some(w.today),
+            ..RangeQuery::default()
         },
     )
     .await
@@ -642,6 +649,8 @@ async fn csv_export_neutralizes_formula_injection_and_enforces_roles(pool: PgPoo
         actor(&w.desk),
         NewStudent {
             name: "=cmd|'/c calc'!A0".into(),
+            email: None,
+            society: None,
             date_of_birth: None,
             branch_id: None,
             notes: None,
@@ -687,6 +696,7 @@ async fn csv_export_neutralizes_formula_injection_and_enforces_roles(pool: PgPoo
         RangeQuery {
             from: Some(w.today),
             to: Some(w.today),
+            ..RangeQuery::default()
         },
     )
     .await
@@ -701,6 +711,7 @@ async fn csv_export_neutralizes_formula_injection_and_enforces_roles(pool: PgPoo
         RangeQuery {
             from: Some(w.today),
             to: Some(w.today),
+            ..RangeQuery::default()
         },
     )
     .await
@@ -793,4 +804,219 @@ async fn morning_summary_whatsapp_queues_once_per_day_for_owners(pool: PgPool) {
     .unwrap();
     assert!(body.contains("Morning summary"), "{body}");
     assert!(body.contains("₹1,500"), "{body}");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn attendance_sheets_feed_and_large_exports_are_not_broken_or_truncated(pool: PgPool) {
+    use ncrm_core::billing;
+    use ncrm_core::integrations::{self, SheetsDataset};
+    use ncrm_core::reports::{ExportKind, RangeQuery};
+
+    let w = world(&pool, "bigexp").await;
+    let mut t = tx(&pool, &w).await;
+    let owner = actor(&w.owner);
+    let desk = actor(&w.desk);
+    billing::subscribe_test_mode(&mut t, owner, "pro")
+        .await
+        .unwrap();
+
+    // Refresh rollups and verify Sheets Attendance CSV succeeds without SQL column mismatch.
+    reports::range(&mut t, owner, RangeQuery::default())
+        .await
+        .unwrap();
+    let att_csv = integrations::sheets_feed(&mut t, owner, SheetsDataset::Attendance)
+        .await
+        .expect("attendance sheets feed must match daily_studio_rollups columns");
+    assert!(
+        att_csv.starts_with("date,came,away,joined,left\n"),
+        "{att_csv}"
+    );
+
+    // Seed 225 students with open charges and payments so >200 rows must export cleanly.
+    for i in 1..=225 {
+        let sid = students::create(
+            &mut t,
+            desk,
+            NewStudent {
+                name: format!("Bulk Student {i:03}"),
+                email: None,
+                society: None,
+                date_of_birth: None,
+                branch_id: None,
+                notes: None,
+                joined_on: Some(w.today),
+                contacts: vec![],
+            },
+        )
+        .await
+        .unwrap()
+        .student
+        .id;
+        fees::add_charge(
+            &mut t,
+            desk,
+            sid,
+            NewCharge {
+                description: "Monthly fee".into(),
+                amount_paise: 100_000,
+                due_on: Some(w.today),
+            },
+        )
+        .await
+        .unwrap();
+        fees::record_payment(
+            &mut t,
+            desk,
+            sid,
+            NewPayment {
+                amount_paise: 20_000,
+                method: PaymentMethod::Cash,
+                reference: None,
+                note: None,
+                received_on: Some(w.today),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let dues_csv = reports::export_csv(
+        &mut t,
+        owner,
+        ExportKind::Dues,
+        RangeQuery {
+            from: Some(w.today),
+            to: Some(w.today),
+            ..RangeQuery::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(dues_csv.lines().count(), 226, "header + 225 owing rows");
+
+    let pay_csv = reports::export_csv(
+        &mut t,
+        owner,
+        ExportKind::Payments,
+        RangeQuery {
+            from: Some(w.today),
+            to: Some(w.today),
+            ..RangeQuery::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pay_csv.lines().count(), 226, "header + 225 payment rows");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn phase_c_branch_filtered_range_and_monthly_rollup(pool: PgPool) {
+    use ncrm_core::billing;
+
+    let w = world(&pool, "phase-c-rep").await;
+    let other = world(&pool, "phase-c-rep-other").await;
+    let mut t = tx(&pool, &w).await;
+    let owner = actor(&w.owner);
+    let desk = actor(&w.desk);
+
+    billing::subscribe_test_mode(&mut t, owner, "growth")
+        .await
+        .unwrap();
+    let south = branches::create(
+        &mut t,
+        NewBranch {
+            name: "South Branch".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Mark attendance in w.batch (first branch) and check south stays at 0 came.
+    let sids = attendance::day(
+        &mut t,
+        desk,
+        DayQuery {
+            date: Some(w.today),
+            branch_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let sid = sids[0].id;
+    let main_branch_id = sids[0].branch_id;
+    attendance::mark(
+        &mut t,
+        desk,
+        sid,
+        Marks {
+            marks: vec![Mark {
+                student_id: w.kids[0],
+                status: AttendanceStatus::Present,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+
+    let north_r = reports::range(
+        &mut t,
+        owner,
+        RangeQuery {
+            from: Some(w.today),
+            to: Some(w.today),
+            branch_id: Some(main_branch_id),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(north_r.total_came, 1);
+
+    let south_r = reports::range(
+        &mut t,
+        owner,
+        RangeQuery {
+            from: Some(w.today),
+            to: Some(w.today),
+            branch_id: Some(south.id),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(south_r.total_came, 0);
+
+    // Foreign branch returns NotFound.
+    let other_sid: Uuid = {
+        let mut ot = tx(&pool, &other).await;
+        sqlx::query_scalar("SELECT id FROM branches LIMIT 1")
+            .fetch_one(ot.conn())
+            .await
+            .unwrap()
+    };
+    let foreign_err = reports::range(
+        &mut t,
+        owner,
+        RangeQuery {
+            from: Some(w.today),
+            to: Some(w.today),
+            branch_id: Some(other_sid),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(foreign_err, Error::NotFound));
+
+    // Monthly rollup returns 6 rows, with financial collection hidden from FrontDesk.
+    let owner_rollups = reports::monthly_rollup(&mut t, owner, 6, Some(main_branch_id))
+        .await
+        .unwrap();
+    assert_eq!(owner_rollups.len(), 6);
+    assert_eq!(owner_rollups[5].came, 1);
+    assert!(owner_rollups[5].collected_paise.is_some());
+
+    let desk_rollups = reports::monthly_rollup(&mut t, desk, 6, None)
+        .await
+        .unwrap();
+    assert_eq!(desk_rollups.len(), 6);
+    assert!(desk_rollups[5].collected_paise.is_none());
 }

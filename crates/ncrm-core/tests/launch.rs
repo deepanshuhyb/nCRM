@@ -109,12 +109,13 @@ async fn billing_leads_and_integrations_respect_roles_tenancy_and_ledgers(pool: 
         &mut tx,
         NewLead {
             name: "=cmd|'/c calc'!A0 Maya".into(),
-            phone: "9811199988".into(),
+            phone: Some("9811199988".into()),
             source: LeadSource::Instagram,
             interested_style: Some("Kathak".into()),
             notes: Some("DM inquiry".into()),
             branch_id: Some(branch_a.id),
             external_lead_id: Some("ig-lead-001".into()),
+            ..Default::default()
         },
     )
     .await
@@ -123,12 +124,10 @@ async fn billing_leads_and_integrations_respect_roles_tenancy_and_ledgers(pool: 
         &mut tx,
         NewLead {
             name: "Different Name Same Lead".into(),
-            phone: "9811199988".into(),
+            phone: Some("9811199988".into()),
             source: LeadSource::Instagram,
-            interested_style: None,
-            notes: None,
-            branch_id: None,
             external_lead_id: Some("ig-lead-001".into()),
+            ..Default::default()
         },
     )
     .await
@@ -143,6 +142,7 @@ async fn billing_leads_and_integrations_respect_roles_tenancy_and_ledgers(pool: 
         ConvertLead {
             branch_id: Some(branch_a.id),
             joined_on: None,
+            phone: None,
         },
     )
     .await
@@ -157,6 +157,7 @@ async fn billing_leads_and_integrations_respect_roles_tenancy_and_ledgers(pool: 
         ConvertLead {
             branch_id: None,
             joined_on: None,
+            phone: None,
         },
     )
     .await
@@ -329,6 +330,7 @@ async fn plan_quotas_enforce_branch_and_student_limits_atomically(pool: PgPool) 
                     relation: ncrm_core::students::Relation::Myself,
                     is_primary: true,
                 }],
+                ..Default::default()
             },
         )
         .await
@@ -377,6 +379,7 @@ async fn plan_quotas_enforce_branch_and_student_limits_atomically(pool: PgPool) 
                         relation: ncrm_core::students::Relation::Myself,
                         is_primary: true,
                     }],
+                    ..Default::default()
                 },
             )
             .await;
@@ -412,6 +415,8 @@ async fn plan_quotas_enforce_branch_and_student_limits_atomically(pool: PgPool) 
         first,
         ncrm_core::students::StudentEdit {
             name: detail.student.name.clone(),
+            email: detail.student.email.clone(),
+            society: detail.student.society.clone(),
             date_of_birth: detail.student.date_of_birth,
             branch_id: detail.student.branch_id,
             status: ncrm_core::students::StudentStatus::Paused,
@@ -436,6 +441,7 @@ async fn plan_quotas_enforce_branch_and_student_limits_atomically(pool: PgPool) 
                 relation: ncrm_core::students::Relation::Myself,
                 is_primary: true,
             }],
+            ..Default::default()
         },
     )
     .await
@@ -446,6 +452,8 @@ async fn plan_quotas_enforce_branch_and_student_limits_atomically(pool: PgPool) 
         first,
         ncrm_core::students::StudentEdit {
             name: detail.student.name,
+            email: detail.student.email,
+            society: detail.student.society,
             date_of_birth: detail.student.date_of_birth,
             branch_id: detail.student.branch_id,
             status: ncrm_core::students::StudentStatus::Active,

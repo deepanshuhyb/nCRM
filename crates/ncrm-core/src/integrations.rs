@@ -224,9 +224,15 @@ pub async fn sheets_feed(
             wtr.write_record([
                 "id",
                 "name",
+                "opportunity_name",
                 "phone",
+                "email",
+                "society",
                 "source",
+                "source_tag",
                 "interested_style",
+                "expected_revenue_inr",
+                "priority",
                 "status",
                 "created_at",
             ])
@@ -235,14 +241,21 @@ pub async fn sheets_feed(
             struct LeadSheetRow {
                 id: Uuid,
                 name: String,
-                phone: String,
+                opportunity_name: Option<String>,
+                phone: Option<String>,
+                email: Option<String>,
+                society: Option<String>,
                 source: String,
+                source_tag: Option<String>,
                 interested_style: Option<String>,
+                expected_revenue_paise: Option<i64>,
+                priority: i16,
                 status: String,
                 created_at: OffsetDateTime,
             }
             let rows = sqlx::query_as::<_, LeadSheetRow>(
-                "SELECT id, name, phone, source, interested_style, status, created_at
+                "SELECT id, name, opportunity_name, phone, email, society, source, source_tag,
+                        interested_style, expected_revenue_paise, priority, status, created_at
                        FROM studio_leads
                       ORDER BY created_at DESC
                       LIMIT 1000",
@@ -250,12 +263,22 @@ pub async fn sheets_feed(
             .fetch_all(tx.conn())
             .await?;
             for r in rows {
+                let rev = r
+                    .expected_revenue_paise
+                    .map(|p| format!("{:.2}", p as f64 / 100.0))
+                    .unwrap_or_default();
                 wtr.write_record([
                     r.id.to_string(),
                     sanitize_csv_cell(&r.name),
-                    sanitize_csv_cell(&r.phone),
+                    sanitize_csv_cell(r.opportunity_name.as_deref().unwrap_or("")),
+                    sanitize_csv_cell(r.phone.as_deref().unwrap_or("")),
+                    sanitize_csv_cell(r.email.as_deref().unwrap_or("")),
+                    sanitize_csv_cell(r.society.as_deref().unwrap_or("")),
                     r.source,
+                    sanitize_csv_cell(r.source_tag.as_deref().unwrap_or("")),
                     sanitize_csv_cell(r.interested_style.as_deref().unwrap_or("")),
+                    rev,
+                    r.priority.to_string(),
                     r.status,
                     r.created_at.date().to_string(),
                 ])
@@ -298,10 +321,10 @@ pub async fn sheets_feed(
             actor.require(Capability::ViewStudio)?;
             wtr.write_record(["date", "came", "away", "joined", "left"])
                 .map_err(|_| Error::Invalid("CSV export failed.".into()))?;
-            let rows: Vec<(Date, i32, i32, i32, i32)> = sqlx::query_as(
-                "SELECT day, came_count, away_count, joined_count, left_count
+            let rows: Vec<(Date, i64, i64, i64, i64)> = sqlx::query_as(
+                "SELECT on_date, came, away, joined_count, left_count
                    FROM daily_studio_rollups
-                  ORDER BY day DESC
+                  ORDER BY on_date DESC
                   LIMIT 365",
             )
             .fetch_all(tx.conn())

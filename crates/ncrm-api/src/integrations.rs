@@ -34,6 +34,22 @@ pub(crate) fn csv_response(filename: &str, body: String) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+pub(crate) fn xlsx_response(filename: &str, body: Vec<u8>) -> Response {
+    let disp = format!("attachment; filename=\"{filename}\"");
+    let mut resp = Response::builder().status(StatusCode::OK);
+    resp = resp
+        .header(
+            header::CONTENT_TYPE,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if let Ok(v) = HeaderValue::from_str(&disp) {
+        resp = resp.header(header::CONTENT_DISPOSITION, v);
+    }
+    resp.body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AccountingQuery {
     #[serde(default)]
@@ -291,12 +307,12 @@ pub async fn v1_create_lead(
         &mut tx,
         NewLead {
             name: body.name,
-            phone: body.phone,
+            phone: Some(body.phone),
             source: LeadSource::Form,
             interested_style: body.interested_style,
             notes: body.notes,
-            branch_id: None,
             external_lead_id: body.external_lead_id,
+            ..Default::default()
         },
     )
     .await?;

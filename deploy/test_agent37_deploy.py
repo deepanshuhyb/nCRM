@@ -51,10 +51,45 @@ class EdgeConfigInvariantsTest(unittest.TestCase):
             self.assertIn("http://api:8080/healthz", block, block_name)
             self.assertIn("http://api:8080", block, block_name)
             self.assertIn("http://web:3000", block, block_name)
-            self.assertIn("webhooks/(whatsapp|razorpay|leads|billing)|public/leads/|v1/", block, block_name)
+            m = re.search(r"location\s+~\s+(\S+)\s*\{", block)
+            self.assertIsNotNone(m, f"missing webhook location regex in {block_name}")
+            route_re = re.compile(m.group(1))
+            for good in (
+                "/webhooks/whatsapp",
+                "/webhooks/instagram",
+                "/webhooks/razorpay",
+                "/webhooks/leads",
+                "/webhooks/email-inbound",
+                "/webhooks/telephony/twilio",
+                "/webhooks/telephony/exotel",
+                "/webhooks/billing",
+                "/public/leads/rhythm-house",
+                "/v1/leads",
+            ):
+                self.assertRegex(good, route_re, f"{block_name} must forward {good}")
+            for bad in ("/leads", "/calls", "/studio", "/webhooks/telephony/a/b"):
+                self.assertNotRegex(bad, route_re, f"{block_name} must not bypass web for {bad}")
             self.assertIn("proxy_set_header Host $host;", block, block_name)
             self.assertIn("proxy_set_header X-Forwarded-Host $host;", block, block_name)
             self.assertIn("proxy_set_header X-Forwarded-Proto https;", block, block_name)
+
+        # Standalone host nginx.conf must forward the exact same webhook surface.
+        host_nginx = (DEPLOY_DIR / "nginx.conf").read_text(encoding="utf-8")
+        hm = re.search(r"location\s+~\s+(\S+)\s*\{", host_nginx)
+        self.assertIsNotNone(hm, "missing webhook location regex in deploy/nginx.conf")
+        host_re = re.compile(hm.group(1))
+        for good in (
+            "/webhooks/whatsapp",
+            "/webhooks/instagram",
+            "/webhooks/email-inbound",
+            "/webhooks/telephony/twilio",
+            "/webhooks/razorpay",
+            "/webhooks/leads",
+            "/webhooks/billing",
+            "/public/leads/rhythm-house",
+            "/v1/leads",
+        ):
+            self.assertRegex(good, host_re, f"deploy/nginx.conf must forward {good}")
 
     def test_compose_edge_overlay_keeps_tunnel_port_internal_and_profiled(self) -> None:
         compose_path = DEPLOY_DIR / "docker-compose.edge.yml"
@@ -95,8 +130,10 @@ class EdgeConfigInvariantsTest(unittest.TestCase):
         env_example = (DEPLOY_DIR / ".env.example").read_text(encoding="utf-8")
         self.assertIn("CLOUDFLARE_TUNNEL_TOKEN=", env_example)
         self.assertIn("ENABLE_TEMP_TEST_ACCOUNT=false", env_example)
+        self.assertIn("INBOUND_EMAIL_WEBHOOK_SECRET=", env_example)
         compose = (DEPLOY_DIR / "docker-compose.yml").read_text(encoding="utf-8")
         self.assertIn("ENABLE_TEMP_TEST_ACCOUNT: ${ENABLE_TEMP_TEST_ACCOUNT:-false}", compose)
+        self.assertIn("INBOUND_EMAIL_WEBHOOK_SECRET: ${INBOUND_EMAIL_WEBHOOK_SECRET:-}", compose)
 
         a37_example = DEPLOY_DIR / "agent37.env.example"
         self.assertTrue(a37_example.is_file(), "deploy/agent37.env.example must exist")
@@ -104,6 +141,18 @@ class EdgeConfigInvariantsTest(unittest.TestCase):
         self.assertIn("AGENT37_API_KEY=", a37_text)
         self.assertIn("AGENT37_REGION=ap-south", a37_text)
         self.assertIn("AGENT37_AUTO_SLEEP=false", a37_text)
+
+    def test_dockerignore_excludes_secrets_and_build_artifacts(self) -> None:
+        root_ignore = DEPLOY_DIR.parent / ".dockerignore"
+        web_ignore = DEPLOY_DIR.parent / "web" / ".dockerignore"
+        self.assertTrue(root_ignore.is_file(), "root .dockerignore must exist")
+        self.assertTrue(web_ignore.is_file(), "web/.dockerignore must exist")
+        root_text = root_ignore.read_text(encoding="utf-8")
+        web_text = web_ignore.read_text(encoding="utf-8")
+        for pat in ("/target", ".env", "node_modules", "web/.next"):
+            self.assertIn(pat, root_text)
+        for pat in ("node_modules", ".next", ".env"):
+            self.assertIn(pat, web_text)
 
 
 class Agent37DeployLogicTest(unittest.TestCase):

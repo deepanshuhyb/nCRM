@@ -23,7 +23,7 @@ studio_slug = sql("select slug from organizations order by created_at limit 1")
 klass = sql("select id from batches where active order by name limit 1")
 session = sql("select s.id from sessions s join organizations o on o.id = s.org_id where s.on_date = (now() at time zone o.timezone)::date order by s.starts_at desc limit 1")
 receipt = sql("select id from payments order by receipt_no limit 1")
-PATHS = ["/", "/attendance", "/students", "/leads", "/students/new", f"/students/{student}", f"/students/{student}#fees",
+PATHS = ["/", "/attendance", "/attendance/teachers", "/students", "/leads", "/leads?view=list", "/leads?view=analytics", "/leads/import", "/calls", "/students/new", f"/students/{student}", f"/students/{student}#fees",
          f"/students/{student}#attendance", f"/students/{student}#progress", f"/students/{student}#details", "/students/import", "/fees",
          "/classes", "/events", "/classes/new", f"/classes/{klass}", "/classes/plans", "/reports", "/team", "/studio", "/branches", "/more"]
 chat = sql("select id from conversations order by last_message_at desc limit 1")

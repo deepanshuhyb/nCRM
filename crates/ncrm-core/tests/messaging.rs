@@ -123,6 +123,8 @@ async fn world(pool: &PgPool, slug: &str) -> World {
         me,
         NewStudent {
             name: "Aarav".into(),
+            email: None,
+            society: None,
             date_of_birth: None,
             branch_id: None,
             notes: None,
@@ -218,7 +220,7 @@ async fn the_inbox_shows_who_wrote_and_staff_can_reply(pool: PgPool) {
     let inbox = messaging::inbox(&mut t, actor(&w.desk)).await.unwrap();
     assert_eq!(inbox.len(), 1);
     let c = &inbox[0];
-    assert_eq!(c.phone, PARENT);
+    assert_eq!(c.phone.as_deref(), Some(PARENT));
     // The studio's own name for them, not the WhatsApp profile name.
     assert_eq!(c.contact_name.as_deref(), Some("Meena"));
     assert_eq!(c.students.as_deref(), Some("Aarav"));
@@ -646,6 +648,8 @@ async fn parent_multi_child_disambiguation_book_and_absence(pool: PgPool) {
         me,
         NewStudent {
             name: "Anya".into(),
+            email: None,
+            society: None,
             date_of_birth: None,
             branch_id: None,
             notes: None,
@@ -969,4 +973,311 @@ async fn crypto_per_studio_ai_provider_and_encrypted_keys(pool: PgPool) {
     assert!(settings.has_own_ai_key);
     assert!(settings.ai_available);
     assert!(!format!("{settings:?}").contains("sk-studio-1"));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn phase_d_bot_shares_public_plans_and_trials_with_prospects_never_student_dues(
+    pool: PgPool,
+) {
+    let w = world(&pool, "phase-d-bot").await;
+    let mut t = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    ncrm_core::plans::create(
+        &mut t,
+        actor(&w.owner),
+        ncrm_core::plans::NewPlan {
+            name: "Monthly Kathak".into(),
+            kind: ncrm_core::plans::PlanKind::Monthly,
+            price_paise: 220_000,
+            classes: None,
+            valid_days: None,
+        },
+    )
+    .await
+    .unwrap();
+    t.commit().await.unwrap();
+
+    let mut rt = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    let facts = bot::facts(&mut rt, STRANGER).await.unwrap();
+    rt.commit().await.unwrap();
+
+    assert_eq!(facts.plans.len(), 1);
+    assert_eq!(facts.plans[0].name, "Monthly Kathak");
+    assert!(facts.branches.iter().any(|b| b == "Hauz Khas"));
+    assert_eq!(facts.inquiry_url.as_deref(), Some("/inquire/phase-d-bot"));
+
+    let fee_reply = bot::menu_reply(&facts, "what is the fee structure?");
+    assert!(!fee_reply.needs_staff, "{fee_reply:?}");
+    assert!(fee_reply.text.contains("Monthly Kathak"), "{fee_reply:?}");
+    assert!(fee_reply.text.contains("₹2,200"), "{fee_reply:?}");
+    assert!(
+        fee_reply.text.contains("/inquire/phase-d-bot"),
+        "{fee_reply:?}"
+    );
+    assert!(!fee_reply.text.contains("Aarav"));
+    assert!(!fee_reply.text.contains("2,500"));
+
+    let trial_reply = bot::menu_reply(&facts, "how can I book a trial class?");
+    assert!(!trial_reply.needs_staff, "{trial_reply:?}");
+    assert!(
+        trial_reply.text.contains("/inquire/phase-d-bot"),
+        "{trial_reply:?}"
+    );
+    assert!(trial_reply.text.contains("Hauz Khas"), "{trial_reply:?}");
+
+    // Asking about a specific student's personal balance still refuses & hands over.
+    let snoop = bot::menu_reply(&facts, "how much does Aarav owe?");
+    assert!(snoop.needs_staff);
+    assert!(!snoop.text.contains("2,500"));
+    assert!(!snoop.text.contains('₹'));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn phase_d_quick_replies_crud_permissions_and_rls(pool: PgPool) {
+    let w = world(&pool, "phase-d-qr").await;
+    let other = world(&pool, "phase-d-qr-other").await;
+
+    let mut t = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    // FrontDesk cannot create quick replies, only list them.
+    let err = messaging::create_quick_reply(
+        &mut t,
+        actor(&w.desk),
+        messaging::NewQuickReply {
+            title: "Fee Structure".into(),
+            category: "fees".into(),
+            body: "Hi {{name}}, fees start at ₹2,200/month.".into(),
+            sort_order: Some(1),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::Forbidden));
+
+    let created = messaging::create_quick_reply(
+        &mut t,
+        actor(&w.owner),
+        messaging::NewQuickReply {
+            title: "Fee Structure".into(),
+            category: "fees".into(),
+            body: "Hi {{name}}, fees at {{studio}} start at ₹2,200/month.".into(),
+            sort_order: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let updated = messaging::update_quick_reply(
+        &mut t,
+        actor(&w.owner),
+        created.id,
+        messaging::QuickReplyEdit {
+            title: Some("Monthly Fee Structure".into()),
+            category: None,
+            body: None,
+            sort_order: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated.title, "Monthly Fee Structure");
+    assert_eq!(updated.sort_order, 2);
+
+    let list_for_desk = messaging::list_quick_replies(&mut t, actor(&w.desk))
+        .await
+        .unwrap();
+    assert_eq!(list_for_desk.len(), 1);
+    t.commit().await.unwrap();
+
+    // RLS prevents other studio from viewing or deleting it.
+    let mut ot = TenantTx::begin(&pool, other.org.id).await.unwrap();
+    assert!(messaging::list_quick_replies(&mut ot, actor(&other.owner))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(matches!(
+        messaging::delete_quick_reply(&mut ot, actor(&other.owner), created.id).await,
+        Err(Error::NotFound)
+    ));
+    ot.commit().await.unwrap();
+
+    let mut t2 = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    messaging::delete_quick_reply(&mut t2, actor(&w.owner), created.id)
+        .await
+        .unwrap();
+    assert!(messaging::list_quick_replies(&mut t2, actor(&w.desk))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn phase_d_media_upload_and_student_lead_message_logs(pool: PgPool) {
+    let w = world(&pool, "phase-d-logs").await;
+    let conv_id = arrives(&pool, &w, says(PARENT, "wamid.parent-log-1", "Hi")).await;
+
+    let mut t = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    // Unsafe MIME refused.
+    let bad_mime = messaging::send_media(
+        &mut t,
+        actor(&w.desk),
+        conv_id,
+        messaging::SendMedia {
+            mime_type: "text/html".into(),
+            filename: "evil.html".into(),
+            caption: None,
+            bytes: b"<script>alert(1)</script>".to_vec(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(bad_mime, Error::Invalid(_)));
+
+    // Safe PNG upload succeeds and keeps local bytes for TestMode proxy/worker.
+    let thread = messaging::send_media(
+        &mut t,
+        actor(&w.desk),
+        conv_id,
+        messaging::SendMedia {
+            mime_type: "image/png".into(),
+            filename: "fee-card.png".into(),
+            caption: Some("Fee card attached".into()),
+            bytes: vec![0x89, b'P', b'N', b'G', 1, 2, 3],
+        },
+    )
+    .await
+    .unwrap();
+    let media_msg = thread.messages.last().unwrap();
+    assert_eq!(media_msg.media_mime.as_deref(), Some("image/png"));
+    assert_eq!(media_msg.media_filename.as_deref(), Some("fee-card.png"));
+    let stored = messaging::local_media_blob(&mut t, actor(&w.desk), media_msg.id)
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(vec![0x89, b'P', b'N', b'G', 1, 2, 3]));
+
+    let kid: Uuid = sqlx::query_scalar("SELECT id FROM students LIMIT 1")
+        .fetch_one(t.conn())
+        .await
+        .unwrap();
+    let student_logs = messaging::student_messages(&mut t, actor(&w.desk), kid)
+        .await
+        .unwrap();
+    assert_eq!(student_logs.threads.len(), 1);
+    assert!(student_logs.threads[0]
+        .messages
+        .iter()
+        .any(|m| m.id == media_msg.id));
+
+    // Instructor lacks UseInbox and is refused.
+    let denied = messaging::student_messages(&mut t, actor(&w.teacher), kid)
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, Error::Forbidden));
+
+    let lead = ncrm_core::leads::create(
+        &mut t,
+        actor(&w.desk),
+        ncrm_core::leads::NewLead {
+            name: "Meena Lead".into(),
+            phone: Some(PARENT.into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let lead_logs = messaging::lead_messages(&mut t, actor(&w.desk), lead.id)
+        .await
+        .unwrap();
+    assert_eq!(lead_logs.threads.len(), 1);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn concurrent_bot_reply_and_staff_takeover_preserve_order_and_pause(pool: PgPool) {
+    let w = world(&pool, "race").await;
+    let c = arrives(&pool, &w, says(PARENT, "wamid.r1", "hello")).await;
+
+    // Case 1: Staff starts send_media before bot_may_answer commits.
+    // bot_may_answer must serialize on the conversation row and observe bot_paused_until.
+    let mut staff_tx = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    let media_thread = messaging::send_media(
+        &mut staff_tx,
+        actor(&w.desk),
+        c,
+        messaging::SendMedia {
+            mime_type: "image/png".into(),
+            filename: "schedule.png".into(),
+            caption: Some("First batch".into()),
+            bytes: vec![0x89, b'P', b'N', b'G', 1, 2, 3],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        media_thread
+            .messages
+            .last()
+            .unwrap()
+            .media_filename
+            .as_deref(),
+        Some("schedule.png")
+    );
+
+    let pool2 = pool.clone();
+    let org_id = w.org.id;
+    let conv_id = c;
+    let mut bot_task = tokio::spawn(async move {
+        let mut bot_tx = TenantTx::begin(&pool2, org_id).await.unwrap();
+        let may = messaging::bot_may_answer(&mut bot_tx, conv_id)
+            .await
+            .unwrap();
+        bot_tx.commit().await.unwrap();
+        may
+    });
+
+    // While staff_tx holds the row lock, bot_may_answer must wait instead of reading stale NULL pause.
+    let early = tokio::time::timeout(std::time::Duration::from_millis(60), &mut bot_task).await;
+    assert!(
+        early.is_err(),
+        "bot_may_answer returned while staff_tx was holding the conversation lock"
+    );
+    staff_tx.commit().await.unwrap();
+    let may = bot_task.await.unwrap();
+    assert!(
+        !may,
+        "bot_may_answer must see bot_paused_until after commit"
+    );
+
+    // Case 2: Unpause bot, start staff_tx first (older BEGIN tx timestamp),
+    // commit a bot reply while staff_tx has not yet inserted, then send_media.
+    // The media message must sort AFTER the committed bot reply (not behind stale tx start time).
+    let mut unpause = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    messaging::hand_back(&mut unpause, actor(&w.desk), c)
+        .await
+        .unwrap();
+    unpause.commit().await.unwrap();
+
+    let mut older_staff_tx = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let mut bot_tx = TenantTx::begin(&pool, w.org.id).await.unwrap();
+    messaging::bot_says(&mut bot_tx, c, "Bot answer before takeover", false)
+        .await
+        .unwrap();
+    bot_tx.commit().await.unwrap();
+
+    let after = messaging::send_media(
+        &mut older_staff_tx,
+        actor(&w.desk),
+        c,
+        messaging::SendMedia {
+            mime_type: "image/png".into(),
+            filename: "after-bot.png".into(),
+            caption: Some("Staff attachment".into()),
+            bytes: vec![0x89, b'P', b'N', b'G', 4, 5, 6],
+        },
+    )
+    .await
+    .unwrap();
+    older_staff_tx.commit().await.unwrap();
+    assert_eq!(
+        after.messages.last().unwrap().media_filename.as_deref(),
+        Some("after-bot.png"),
+        "staff media inserted after committed bot reply must sort last"
+    );
 }

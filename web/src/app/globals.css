@@ -406,6 +406,7 @@ body {
   .tag-good { background: var(--good); color: var(--good-text); }
   .tag-quiet { background: var(--track); color: var(--ink); }
   .tag-dark { background: var(--pill); color: var(--on-pill); }
+  .tag-accent { background: var(--accent); color: var(--on-accent); }
   .hero .tag-quiet { color: var(--hero-ink); }
 
   .segmented {

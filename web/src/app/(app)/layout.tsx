@@ -2,9 +2,11 @@ import { cookies } from "next/headers";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 
+import { ChatboxPopover } from "@/components/chatbox-popover";
+import { CallPopupBanner } from "@/components/call-popup-banner";
 import { QuickJump } from "@/components/quick-jump";
 import { BottomNav, SideNav, SignOutButton, StudioSwitcher, ThemeToggle } from "@/components/shell-controls";
-import { getMe } from "@/lib/api-server";
+import { getMe, getStudio } from "@/lib/api-server";
 import { groupedNavFor, navFor } from "@/lib/nav";
 import { ROLE_LABEL } from "@/lib/types";
 
@@ -23,6 +25,9 @@ export default async function AppLayout({ children }: LayoutProps<"/">) {
   const nav = navFor(me.studio.capabilities);
   const navGroups = groupedNavFor(me.studio.capabilities);
   const canSearchStudents = me.studio.capabilities.includes("manage_students");
+  const canUseInbox = me.studio.capabilities.includes("use_inbox");
+  const canManageMessaging = me.studio.capabilities.includes("manage_messaging");
+  const studio = canUseInbox ? await getStudio().catch(() => null) : null;
   const studios = me.memberships.map((m) => ({ orgId: m.org_id, name: m.org_name }));
 
   return (
@@ -60,6 +65,18 @@ export default async function AppLayout({ children }: LayoutProps<"/">) {
           <QuickJump items={nav} canSearchStudents={canSearchStudents} compact />
           <SignOutButton />
         </header>
+        {canUseInbox ? (
+          <>
+            <div className="no-print mx-auto flex w-full max-w-[1240px] items-center justify-end px-4 pt-2 lg:px-9 lg:pt-4">
+              <ChatboxPopover
+                studioName={me.studio.org_name}
+                studioSlug={studio?.slug ?? ""}
+                canManageMessaging={canManageMessaging}
+              />
+            </div>
+            <CallPopupBanner />
+          </>
+        ) : null}
         <main id="main" className="main">
           {!me.studio.subscription_active ? (
             <div

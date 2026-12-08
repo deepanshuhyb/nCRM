@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::db::TenantTx;
 use crate::whatsapp::MessageSender;
-use crate::{attendance, auth, fees, messaging, reports, Result};
+use crate::{attendance, auth, fees, messaging, reports, telephony, Result};
 
 /// Every studio's id. The one cross-studio query jobs make; it returns
 /// ids only.
@@ -195,4 +195,33 @@ pub async fn housekeeping(pool: &PgPool) -> Result<Housekeeping> {
         }
     }
     Ok(done)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CallCampaignPass {
+    pub studios: usize,
+    pub dialed: u32,
+    pub skipped: u32,
+    pub failed: u32,
+    pub errors: Vec<(Uuid, String)>,
+}
+
+/// Dispatch one small paced batch per studio that has a running outbound calling campaign.
+pub async fn advance_call_campaigns(pool: &PgPool, secret_key: &[u8]) -> Result<CallCampaignPass> {
+    let ids = telephony::studios_with_running_campaigns(pool).await?;
+    let mut pass = CallCampaignPass {
+        studios: ids.len(),
+        ..CallCampaignPass::default()
+    };
+    for org_id in ids {
+        match telephony::advance_campaign_batch(pool, org_id, secret_key, 20).await {
+            Ok(step) => {
+                pass.dialed += step.dialed;
+                pass.skipped += step.skipped;
+                pass.failed += step.failed;
+            }
+            Err(err) => pass.errors.push((org_id, err.to_string())),
+        }
+    }
+    Ok(pass)
 }

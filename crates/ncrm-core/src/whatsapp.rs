@@ -308,6 +308,18 @@ impl WhatsApp {
         }
     }
 
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    pub fn api_base(&self) -> &str {
+        &self.config.api_base
+    }
+
+    pub fn token(&self) -> &str {
+        &self.config.token
+    }
+
     /// Fetch Lead Ads form submission fields from Meta Graph API (`GET /{leadgen_id}`).
     pub async fn fetch_lead(&self, leadgen_id: &str) -> Result<MetaLeadFields, SendError> {
         let clean = leadgen_id.trim();
@@ -442,6 +454,101 @@ impl WhatsApp {
             "text": { "body": text, "preview_url": false }
         });
         self.post(from_number_id, &body).await
+    }
+
+    /// Upload media bytes to Meta Graph API (`POST /{from_number_id}/media`),
+    /// returning Meta's `media_id` without exposing filenames containing CR/LF/quotes.
+    pub async fn upload_media(
+        &self,
+        from_number_id: &str,
+        mime_type: &str,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<String, SendError> {
+        let clean_name: String = filename
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\\' | '/'))
+            .take(120)
+            .collect();
+        let clean_name = if clean_name.is_empty() {
+            "attachment".to_string()
+        } else {
+            clean_name
+        };
+        let boundary = format!("----ncrmBoundary{}", uuid::Uuid::new_v4().simple());
+        let mut payload = Vec::with_capacity(bytes.len() + 512);
+        payload.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"messaging_product\"\r\n\r\nwhatsapp\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"type\"\r\n\r\n{mime_type}\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{clean_name}\"\r\nContent-Type: {mime_type}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        payload.extend_from_slice(bytes);
+        payload.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let url = format!("{}/{}/media", self.config.api_base, from_number_id);
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(&self.config.token)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(payload)
+            .send()
+            .await
+            .map_err(|_| SendError::Unreachable)?;
+        let status = response.status();
+        let reply = response.json::<serde_json::Value>().await.ok();
+        if status.is_success() {
+            return reply
+                .as_ref()
+                .and_then(|v| v.get("id")?.as_str())
+                .map(|s| s.to_string())
+                .ok_or(SendError::Refused {
+                    status: 502,
+                    code: None,
+                });
+        }
+        let code = reply.and_then(|v| v.get("error")?.get("code")?.as_i64());
+        Err(SendError::Refused {
+            status: status.as_u16(),
+            code,
+        })
+    }
+
+    /// Send an uploaded media message (`image`, `document`, `audio`, `video`).
+    pub async fn send_media(
+        &self,
+        from_number_id: &str,
+        phone: &str,
+        kind: &str,
+        media_id: &str,
+        caption: Option<&str>,
+        filename: Option<&str>,
+    ) -> Result<String, SendError> {
+        let mut inner = serde_json::Map::new();
+        inner.insert("id".into(), json!(media_id));
+        if let Some(cap) = caption.filter(|c| !c.trim().is_empty()) {
+            if matches!(kind, "image" | "document" | "video") {
+                inner.insert("caption".into(), json!(cap));
+            }
+        }
+        if kind == "document" {
+            if let Some(name) = filename {
+                inner.insert("filename".into(), json!(name));
+            }
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("messaging_product".into(), json!("whatsapp"));
+        body.insert("to".into(), json!(phone.trim_start_matches('+')));
+        body.insert("type".into(), json!(kind));
+        body.insert(kind.into(), serde_json::Value::Object(inner));
+        self.post(from_number_id, &serde_json::Value::Object(body))
+            .await
     }
 
     /// Send an approved template with its `{{1}}, {{2}}…` filled in, in
@@ -768,6 +875,15 @@ pub enum WebhookEvent {
         status: String,
         error_code: Option<i64>,
     },
+    /// Incoming WhatsApp Business Calling notification (`field: "calls"`).
+    Call {
+        to_number_id: String,
+        call_id: String,
+        from: String,
+        /// e.g. `connect`, `terminate`, `miss`.
+        event: String,
+        profile_name: Option<String>,
+    },
 }
 
 /// Pick the events out of a delivery. Anything unrecognised is skipped:
@@ -918,6 +1034,41 @@ pub fn parse_webhook(body: &serde_json::Value) -> Vec<WebhookEvent> {
                 wa_message_id: id.to_string(),
                 status: status.to_string(),
                 error_code,
+            });
+        }
+        for c in value
+            .get("calls")
+            .and_then(|c| c.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let (Some(call_id), Some(from)) = (
+                c.get("id").and_then(|v| v.as_str()),
+                c.get("from").and_then(|v| v.as_str()),
+            ) else {
+                continue;
+            };
+            if call_id.is_empty()
+                || call_id.len() > 200
+                || !(8..=15).contains(&from.len())
+                || !from.chars().all(|ch| ch.is_ascii_digit())
+            {
+                continue;
+            }
+            if c.get("direction").and_then(|v| v.as_str()) == Some("BUSINESS_INITIATED") {
+                continue;
+            }
+            let event = c
+                .get("event")
+                .and_then(|v| v.as_str())
+                .or_else(|| c.get("status").and_then(|v| v.as_str()))
+                .unwrap_or("connect");
+            events.push(WebhookEvent::Call {
+                to_number_id: to_number_id.to_string(),
+                call_id: call_id.to_string(),
+                from: format!("+{from}"),
+                event: event.chars().take(40).collect(),
+                profile_name: name_of(from),
             });
         }
     }
@@ -1138,5 +1289,26 @@ mod tests {
             "messages": [{ "from": "919811100001", "id": "w", "type": "text", "text": { "body": "x" } }]
         }}]}]}))
         .is_empty());
+
+        let call_body = serde_json::json!({
+            "object": "whatsapp_business_account",
+            "entry": [{ "id": "1", "changes": [{ "field": "calls", "value": {
+                "metadata": { "phone_number_id": "555" },
+                "contacts": [{ "profile": { "name": "Priya" }, "wa_id": "919844400001" }],
+                "calls": [{ "id": "wacid.9", "from": "919844400001", "event": "connect", "direction": "USER_INITIATED" }]
+            }}]}]
+        });
+        let call_events = parse_webhook(&call_body);
+        assert_eq!(call_events.len(), 1);
+        assert_eq!(
+            call_events[0],
+            WebhookEvent::Call {
+                to_number_id: "555".into(),
+                call_id: "wacid.9".into(),
+                from: "+919844400001".into(),
+                event: "connect".into(),
+                profile_name: Some("Priya".into()),
+            }
+        );
     }
 }

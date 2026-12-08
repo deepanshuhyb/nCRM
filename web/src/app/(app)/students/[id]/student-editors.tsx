@@ -295,6 +295,8 @@ export function AddContactForm({ studentId }: { studentId: string }) {
 type EditableStudent = {
   id: string;
   name: string;
+  email: string | null;
+  society: string | null;
   date_of_birth: string | null;
   branch_id: string | null;
   status: StudentStatus;
@@ -317,6 +319,8 @@ export function EditStudentForm({
   const router = useRouter();
   const [form, setForm] = useState({
     name: student.name,
+    email: student.email ?? "",
+    society: student.society ?? "",
     date_of_birth: student.date_of_birth ?? "",
     branch_id: student.branch_id ?? "",
     status: student.status,
@@ -342,6 +346,8 @@ export function EditStudentForm({
     try {
       await apiSend("PUT", `/students/${student.id}`, {
         name: form.name.trim(),
+        email: form.email.trim() || null,
+        society: form.society.trim() || null,
         date_of_birth: form.date_of_birth || null,
         branch_id: form.branch_id || null,
         status: form.status,
@@ -407,6 +413,18 @@ export function EditStudentForm({
                 </option>
               ))}
             </select>
+          </div>
+          <div>
+            <label htmlFor="edit-email" className="field-label">
+              Email
+            </label>
+            <input id="edit-email" type="email" className="field" value={form.email} maxLength={160} onChange={(e) => setForm({ ...form, email: e.target.value })} />
+          </div>
+          <div>
+            <label htmlFor="edit-society" className="field-label">
+              Residential society
+            </label>
+            <input id="edit-society" className="field" value={form.society} maxLength={120} onChange={(e) => setForm({ ...form, society: e.target.value })} />
           </div>
         </div>
         <div>

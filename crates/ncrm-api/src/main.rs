@@ -141,6 +141,10 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| s.len() >= 16);
+    state.inbound_email_secret = std::env::var("INBOUND_EMAIL_WEBHOOK_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 16);
     if !cookie_secure {
         tracing::warn!("COOKIE_SECURE is off; only do this for local development over http");
     }

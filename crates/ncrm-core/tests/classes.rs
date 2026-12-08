@@ -171,6 +171,8 @@ async fn student(pool: &PgPool, s: &Studio, name: &str) -> Uuid {
         actor(&s.owner),
         NewStudent {
             name: name.into(),
+            email: None,
+            society: None,
             date_of_birth: None,
             branch_id: Some(s.north.id),
             notes: None,
@@ -709,6 +711,8 @@ async fn students_on_a_break_or_gone_arent_enrolled_and_leaving_ends_classes(poo
     let today = t.studio_today().await.unwrap();
     let set_status = |status| StudentEdit {
         name: "Aarav".into(),
+        email: None,
+        society: None,
         date_of_birth: None,
         branch_id: Some(s.north.id),
         status,

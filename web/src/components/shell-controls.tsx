@@ -9,7 +9,9 @@ import { apiSend } from "@/lib/api-client";
 import { BOTTOM_NAV_SLOTS, type NavGroup, type NavItem } from "@/lib/nav";
 
 function isActive(pathname: string, href: string) {
-  return href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(`${href}/`);
+  if (href === "/") return pathname === "/";
+  if (href === "/attendance" && pathname.startsWith("/attendance/teachers")) return false;
+  return pathname === href || pathname.startsWith(`${href}/`);
 }
 
 /** The desktop sidebar's grouped page list. */

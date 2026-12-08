@@ -12,6 +12,8 @@ export const metadata: Metadata = { title: "Import students" };
 const COLUMNS: { name: string; note: string }[] = [
   { name: "Name", note: "required" },
   { name: "Phone", note: "WhatsApp number" },
+  { name: "Email", note: "optional" },
+  { name: "Residential society", note: "optional" },
   { name: "Contact name", note: "whose number" },
   { name: "Relation", note: "Mother, Father…" },
   { name: "Mother's phone", note: "and name" },
@@ -21,6 +23,8 @@ const COLUMNS: { name: string; note: string }[] = [
   { name: "Branch", note: "by name" },
   { name: "Class", note: "optional, puts them in it" },
   { name: "Plan", note: "monthly plan name" },
+  { name: "Opening balance", note: "pending fee in ₹" },
+  { name: "Pack credits", note: "classes left (manager/owner)" },
   { name: "Notes", note: "" },
 ];
 

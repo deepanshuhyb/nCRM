@@ -299,6 +299,8 @@ async fn team_changes_are_audited_without_phone_numbers(pool: PgPool) {
 fn kid(name: &str, contacts: Vec<NewContact>) -> NewStudent {
     NewStudent {
         name: name.into(),
+        email: None,
+        society: None,
         date_of_birth: Some(Date::from_calendar_date(2015, Month::March, 4).unwrap()),
         branch_id: None,
         notes: None,
@@ -488,6 +490,8 @@ async fn status_changes_and_contact_management(pool: PgPool) {
         s.student.id,
         StudentEdit {
             name: "Kabir T.".into(),
+            email: None,
+            society: None,
             date_of_birth: None,
             branch_id: None,
             status: StudentStatus::Left,
@@ -573,6 +577,8 @@ async fn students_and_contacts_never_cross_studios(pool: PgPool) {
     ));
     let edit = StudentEdit {
         name: "Hijacked".into(),
+        email: None,
+        society: None,
         date_of_birth: None,
         branch_id: None,
         status: StudentStatus::Left,
@@ -701,6 +707,8 @@ async fn contacts_delete_trigger_protects_linked_contacts_and_merge_cleans_up(po
         actor(&desk),
         NewStudent {
             name: "Aarav".into(),
+            email: None,
+            society: None,
             date_of_birth: None,
             branch_id: None,
             notes: None,

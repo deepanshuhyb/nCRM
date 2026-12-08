@@ -369,7 +369,7 @@ Browser ──POST /api/branches──▶ Next.js route handler app/api/[...path
    data; no data is cached in the browser.
 
 The gateway only forwards paths whose first segment is on the allowlist in
-`src/lib/bff.ts`: `attendance`, `auth`, `batches`, `bookings`, `branches`, `breaks`, `charges`,
+`src/lib/bff.ts`: `attendance`, `auth`, `batches`, `bookings`, `branches`, `breaks`, `calls`, `charges`,
 `contacts`, `enrollments`, `fees`, `inbox`, `messaging`, `payments`,
 `plans`, `reports`, `rooms`, `sessions`, `staff`, `students`, `studio`,
 `summary`. Bodies are read with a running
@@ -532,29 +532,46 @@ same `not_found`/`too_large` shapes for paths or bodies it refuses itself.
 | `POST /students/{id}/credits/sell` | manage fees | Sell a pack or drop-in: `{plan_id, paid?: {method, reference?}}`. The price becomes a charge, paid on the spot or left due |
 | `POST /students/{id}/credits/give`, `/take-back` | manage classes | Free classes or take some back, with a reason |
 | `POST /students/import/preview?branch_id=` | manage students | Body: the .xlsx or .csv file. What would happen to every row; writes nothing |
-| `POST /students/import?branch_id=` | manage students | Same file: adds the ready rows in one transaction, skips the rest |
+| `POST /students/import?branch_id=` | manage students | Same file: adds ready rows in one transaction (`email`, `society`, `opening_balance`, optional `pack_credits` when `ManageClasses`), skips the rest |
+| `GET, POST /leads` | manage students | List leads (`?status=`) or create with opportunity name, email, revenue, priority, society, `call`/`email`/social sources |
+| `PATCH /leads/{id}` | manage students | Inline update lead fields (`opportunity_name`, `email`, `expected_revenue_paise`, `priority`, `society`, `source_tag`, `interested_style`, `branch_id`, `notes`) and stage moves (refuses direct jump to `converted`) |
+| `POST /leads/{id}/trial` | manage students | Book lead onto an upcoming studio session (`trial_booked`), enforcing `batches -> sessions -> studio_leads` lock order and class capacity |
+| `GET /leads/trial-sessions` | manage students | Next 14 days of open studio meetings for trial scheduling (auto-materializes missing timetable sessions) |
+| `GET /leads/analytics` | manage students (`ViewFinancials` for `₹` pipeline sums) | 7-stage funnel breakdown, conversion rate %, source attribution; hides revenue rollups from `FrontDesk` |
+| `GET /leads/export?format=csv\|xlsx` | manage students | Formula-safe CSV or `.xlsx` lead export |
+| `POST /leads/import/preview`, `/leads/import` | manage students | Bulk import `.xlsx`/`.csv` leads/calling sheets (up to 5,000 rows, deduped by phone/email); `GET /leads/import/template?format=csv\|xlsx` |
+| `GET, POST /public/leads/{slug}` | public (rate-limited) | Hosted studio inquiry lookup (active branches & styles) and honeypot-guarded form submission |
+| `POST /webhooks/email-inbound` | HMAC / Bearer secret | Signed inbound Email-to-Lead intake (`X-Email-Signature-256` or `Authorization: Bearer`), deduplicated by `Message-ID` |
 | `GET /sessions?date=&branch_id=` | view studio | One day's class meetings (today by default, 90 days back to 30 days ahead) with capacity, booking, waitlist, and attendance counts |
 | `POST /sessions` | mark any attendance | Schedule a one-off extra meeting for an active class (`manual = true`, room/teacher clash guarded) |
-| `GET /sessions/{id}` | view studio | One meeting; `roster` and `bookings` are null unless you may mark it or manage students; `can_mark`, `has_marks` |
+| `GET /sessions/{id}` | view studio | One meeting; `roster`, `bookings`, and `trials` are null unless you may mark it or manage students; `can_mark`, `has_marks` |
 | `PUT /sessions/{id}` | mark any attendance | Reschedule one meeting to another date/time/room/instructor (`manual = true`, date/time locked once attendance is marked) |
 | `POST /sessions/{id}/bookings`, `DELETE /bookings/{id}` | mark any attendance | Book a drop-in spot or add to waitlist FIFO when full; cancelling promotes the earliest waitlisted guest |
+| `PUT /sessions/{id}/trials/{lead_id}` | mark own attendance (session's teacher or mark-any) | Mark booked trial prospect `attended` / `no_show`; `attended` auto-advances `trial_booked` leads to `trial_attended` |
 | `GET/POST /students/{id}/breaks`, `DELETE /breaks/{id}` | manage students | Scheduled date breaks (non-overlapping, skip expected rosters and streak alerts during those dates) |
 | `PUT /sessions/{id}/attendance` | mark own attendance, and the session must be yours unless you mark any | Body `{marks: [{student_id, status}]}`. Each mark replaces that student's earlier one. Up to 600 at once |
 | `POST /sessions/{id}/drop-ins`, `DELETE /sessions/{id}/drop-ins/{student_id}` | same | Add someone who isn't a regular (marked present, one credit used); take them off again (credit returned) |
 | `PUT /sessions/{id}/teacher` | same | `{present, instructor_id}`. Instructors can check themselves in; only "mark any" can set a substitute or mark a teacher absent |
 | `POST /sessions/{id}/cancel`, `/restore` | mark any attendance | Cancel with a reason (marks cleared, credits returned); undo it |
 | `GET /attendance/alerts` | view studio | Classes in the last 7 days that are over and not fully marked; students whose last three or more marks in a class are absences. Instructors get their own classes only |
+| `GET /attendance/teachers` | view studio | Teacher attendance summary (present/late/excused/absent counts & scheduled sessions taught; Instructors see self only). `/export?format=csv\|xlsx` downloads formula-safe CSV/Excel |
+| `GET/POST/DELETE /attendance/teachers/leaves` | view studio / mark any | List reported teacher leaves, mark self/staff leave, or clear/delete reported leave |
 | `GET /students/{id}/attendance` | manage students | Came and missed in the last 30 days, and the latest marks |
 | `GET /reports/attendance?days=` | view studio | Marks per day across the studio (came, away), one row for every day, 7 to 92 days |
 | `GET /reports/students` | view studio | Joined and left per month, last six months |
 | `GET /reports/fees` | manage fees | What's owed in four age buckets; `collection` (charged, collected, per day this month) is null without "view financials" |
-| `GET /reports/range?from=&to=` | view studio | Daily attendance, student movement, and role-gated collection & dues over up to 366 days from `daily_studio_rollups` |
-| `GET /reports/export?kind=&from=&to=` | view studio / fees / financials | Formula-safe CSV export (`attendance`, `dues`, `payments`) with `Content-Disposition: attachment` |
+| `GET /reports/range?from=&to=&branch_id=` | view studio | Daily attendance, student movement, and role-gated collection & dues over up to 366 days from `daily_studio_rollups` |
+| `GET /reports/summary` / `GET /reports/monthly-rollup` | view studio | Real-time attendance/student/fee/lead KPI snapshot and 12-month roll-up table (`collected_paise` role-gated) |
+| `GET /reports/export?kind=&from=&to=&format=csv\|xlsx` | view studio / fees / financials | Paginated (no 200-row cap) formula-safe CSV or Excel `.xlsx` export (`attendance`, `dues`, `payments`) with `Content-Disposition: attachment` |
 | `GET/PUT /reports/morning-summary` | view financials | Daily owner WhatsApp morning summary toggle and preview (queued once per studio date by worker) |
 | `GET /batches/{id}/history` | view studio | Came and away at a class's last eight marked or cancelled meetings |
-| `GET /inbox` | use inbox | WhatsApp conversations, those waiting for a person first. Times also come in the studio's own date and clock |
+| `GET /inbox` | use inbox | WhatsApp & Instagram conversations (`?channel=whatsapp\|instagram` optional), waiting-first, studio clock |
+| `GET/POST /inbox/quick-replies`, `PATCH/DELETE /inbox/quick-replies/{id}` | use inbox / manage messaging | Searchable saved quick-reply handover templates with `{{name}}`/`{{studio}}`/`{{inquiry_url}}` variables |
 | `POST /inbox/start` | use inbox | `{phone, template_id, params?}`: start or reopen a conversation with an approved WhatsApp template |
-| `GET /inbox/media/{id}` | use inbox | Authenticated studio-scoped media proxy for inbound WhatsApp attachments (`nosniff`, CSP `default-src 'none'`, `attachment` for docs) |
+| `POST /inbox/{id}/link-contact` | use inbox | `{phone}`: link an E.164 phone number onto an omnichannel / Instagram thread (and its linked lead if unnumbered) |
+| `GET /inbox/media/{id}` | use inbox | Authenticated studio-scoped media proxy for inbound/local attachments (`nosniff`, CSP `default-src 'none'`, `attachment` for docs) |
+| `POST /inbox/{id}/media` | use inbox | Raw binary upload (<= 2 MiB; JPEG/PNG/WebP/PDF/audio/MP4) queued into thread & served cleanly in Test/Cloud mode |
+| `GET /students/{id}/messages`, `GET /leads/{id}/messages` | manage students + use inbox / use inbox | Read-only communication logs across a student's or lead's conversations |
 | `GET /inbox/{id}` | use inbox | One conversation with its latest 200 messages (including media metadata). Opening it marks it read |
 | `POST /inbox/{id}/reply` | use inbox | `{text}`: queue a reply (refused more than 24 hours after their last message) and pause the bot there |
 | `POST /inbox/{id}/template` | use inbox | `{template_id, params?}`: send an approved template in an existing thread (works outside the 24-hour window) |
@@ -568,7 +585,12 @@ same `not_found`/`too_large` shapes for paths or bodies it refuses itself.
 | `GET /messaging/wallet` | manage messaging | Remaining WhatsApp message credits, monthly usage, and recent ledger entries |
 | `POST /messaging/wallet/top-up` | manage billing | Owner adds message credits to the studio wallet |
 | `GET /webhooks/whatsapp` | Meta's verify token | Meta's one-time check that the address is ours |
-| `POST /webhooks/whatsapp` | Meta's signature | Incoming messages and delivery reports. No session; not behind the origin guard |
+| `POST /webhooks/whatsapp` | Meta's signature | Incoming messages, delivery reports, and WhatsApp Voice Call webhooks (`field: "calls"`). No session; not behind the origin guard |
+| `GET/PUT /studio/telephony` | manage billing | Studio telephony config (`test_mode`, Twilio, Exotel, Ozonetel), masked credential presence (`has_auth_token`, `has_webhook_secret`), caller ID, and calling hours |
+| `POST /calls/dial`, `GET /calls/ringing`, `GET /calls/logs`, `PATCH /calls/logs/{id}` | use inbox | Click-to-call dialer (respects `do_not_call`), active inbound pop-up feed, call history, and disposition/DND updates |
+| `GET/POST /calls/campaigns`, `POST /calls/campaigns/preview`, `POST /calls/campaigns/{id}/action` | use inbox | Filtered bulk outbound campaign audience preview/creation (up to 5,000 leads, excluding Lost/DND) and start/pause/resume/cancel controls |
+| `POST /webhooks/telephony/{provider}` | Telephony HMAC | Verifies `X-Webhook-Signature` per studio caller DID (`To` for inbound or `From` for outbound status callbacks via `resolve_webhook_studio`) and updates/records PSTN call status, `duration_secs`, and inbound caller pop-ups |
+| `GET /webhooks/instagram` / `POST /webhooks/instagram` | Meta's verify token / signature | Two-way Instagram DM webhook sync, `instagram` auto-lead capture, and bot/outbox reply via Meta Graph |
 | `POST /webhooks/razorpay` | Razorpay HMAC | Verifies per-studio webhook signature and matches paid links to receipts idempotently |
 | `GET /fees/summary` | manage fees | To collect, overdue, students owing, fee settings; `collected_this_month_paise` is null without "view financials" |
 | `PUT /fees/settings` | manage classes | `{fees_from, fee_due_day}`: start monthly fees from a month (this one or later), or `null` to stop |
@@ -576,6 +598,7 @@ same `not_found`/`too_large` shapes for paths or bodies it refuses itself.
 | `GET /fees/razorpay` / `PUT /fees/razorpay` | manage fees / billing | Masked Razorpay config; Owner stores encrypted API & webhook secrets |
 | `GET /fees/reminders` / `PUT /fees/reminders` | manage fees / classes | Fee reminder schedule (upcoming, overdue, escalation) and desk follow-up fallbacks |
 | `GET /fees/dues?branch_id=&limit=&offset=` | manage fees | Students who owe, most overdue first |
+| `GET /fees/overview?status=&month=&branch_id=&q=&limit=&offset=` | manage fees | Unified Student Fee Dashboard returning billed, paid, pending balance, overdue flag, Red/Green status badge, and month-wise fee recovery breakdown. `/fees/overview/export?format=csv\|xlsx` exports all rows |
 | `GET /students/{id}/fees` | manage fees | Balance (due, overdue, advance), charges (with `waived_paise`), payments, and payment links |
 | `POST /students/{id}/charges` | manage fees | Add a charge by hand: `{description, amount_paise, due_on?}` |
 | `POST /students/{id}/payments` | manage fees | Record money: `{amount_paise, method, reference?, note?, received_on?}` (today or up to 60 days back). Returns the receipt |
@@ -776,12 +799,15 @@ else:
 | `orgs::find_by_slug` | Used by `ncrm-dev-seed`, self-serve signup uniqueness checks, and `/public/leads/{slug}` intake |
 | `orgs::connect_whatsapp` | Owner-only embedded signup check ensuring WhatsApp number IDs, Meta Page IDs, and IG IDs never collide across studios (`ncrm_app` cannot update those columns) |
 | `orgs::studio_for_channel` | Routes signed Meta WhatsApp, Lead Ads Page IDs, and Instagram handles to one `org_id` without trusting caller payload `org_id` |
+| `orgs::studio_for_inbound_email` | Resolves an inbound Email-to-Lead recipient address (`organizations.inbound_email_address` or `+<slug>` / `<slug>@...`) to one `org_id` after verifying webhook signature |
 | `integrations::authenticate_api_key` | Resolves `ncrm_sk_*` Bearer tokens across studios via SHA-256 hash lookup and updates `last_used_at` |
 | `integrations::deliver_pending_webhooks` | Scans org IDs with due pending deliveries, then opens `TenantTx` per studio to decrypt secrets and POST signed payloads |
 | `auth::cleanup` | Deletes old sign-in codes, expired sessions, and expired rate-limit windows; those tables belong to no studio |
 | `security::hit_pg` | Atomic shared per-IP rate-limit window upsert in `platform.rate_limits` across API instances |
 | `jobs::studio_ids` | The worker's list of studios to do upkeep for. Returns ids only; everything it then does for a studio runs inside that studio's `TenantTx` |
 | `jobs::studios_with_messages_to_send` | The worker's list of studios with WhatsApp messages waiting. Returns ids only; sending then runs inside each studio's `TenantTx` |
+| `telephony::studios_with_running_campaigns` | Worker scan returning only `org_id`s with `running` call campaigns; each batch runs inside `TenantTx` under `FOR UPDATE SKIP LOCKED` |
+| `telephony::resolve_webhook_studio` | Maps an inbound telephony DID (`caller_id`) to `(org_id, webhook_secret)` after verifying the per-studio HMAC signature |
 | `messaging::studio_for_number` | An incoming WhatsApp message names the number it was sent *to*, and nothing else says which studio it is for. Takes Meta's id for that number, returns one studio id or nothing. Called only by the webhook, after the signature check |
 | `ncrm-admin whatsapp list / set / clear` | The operator's tool that says which number belongs to which studio. Not reachable over HTTP; it needs the database password |
 
@@ -792,6 +818,7 @@ else:
 | `DATABASE_URL` | api, worker, tests | Postgres connection. The user must own the schema (and may create databases, for tests). |
 | `AUTH_SECRET` | api, worker | At least 32 bytes. Keys sign-in OTP HMACs and derives the AES-256-GCM subkey for sealed AI keys, payment keys, WABA tokens, and webhook secrets. Generate with `openssl rand -base64 48`. |
 | `BILLING_WEBHOOK_SECRET` | api | Shared secret verifying HMAC-SHA256 `X-Razorpay-Signature` / `X-Billing-Signature` on `/webhooks/billing`. |
+| `INBOUND_EMAIL_WEBHOOK_SECRET` | api | Shared secret verifying `X-Email-Signature-256` / `Bearer` on `POST /webhooks/email-inbound` (`404` when unset). |
 | `BILLING_PROVIDER`, `PLATFORM_RAZORPAY_*`, `PLATFORM_RZP_PLAN_*` | api | `test` (default) or `razorpay` for live SaaS subscription checkouts, paid wallet packs, and GST invoicing. |
 | `ALLOWED_ORIGINS` | api | Exact dashboard origin(s), comma-separated, e.g. `https://app.example.com`. State-changing requests from other pages are refused. |
 | `ALLOW_SELF_SERVE_SIGNUP` | api | Default `true`. Set `false` during an invite-only pilot to disable `/sign-up` and `POST /onboarding/signup`. |

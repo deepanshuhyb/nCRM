@@ -282,6 +282,23 @@ pub struct RangeQuery {
     pub from: Option<Date>,
     #[serde(default)]
     pub to: Option<Date>,
+    #[serde(default)]
+    pub branch_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MonthlyRollup {
+    pub month: String,
+    pub came: i64,
+    pub away: i64,
+    pub attendance_rate_percent: f64,
+    pub joined: i64,
+    pub left: i64,
+    pub new_leads: i64,
+    pub converted_leads: i64,
+    pub billed_paise: Option<i64>,
+    pub collected_paise: Option<i64>,
+    pub pending_paise: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
@@ -403,12 +420,27 @@ pub async fn refresh_rollups(tx: &mut TenantTx, from: Date, to: Date) -> Result<
     Ok(())
 }
 
-/// Custom date-range report backed by `daily_studio_rollups` with role filtering.
+async fn ensure_branch_exists(tx: &mut TenantTx, branch_id: Option<Uuid>) -> Result<()> {
+    if let Some(bid) = branch_id {
+        let valid: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM branches WHERE id = $1)")
+                .bind(bid)
+                .fetch_one(tx.conn())
+                .await?;
+        if !valid {
+            return Err(Error::NotFound);
+        }
+    }
+    Ok(())
+}
+
+/// Custom date-range report backed by `daily_studio_rollups` (or live branch-scoped
+/// queries when `branch_id` is supplied) with role filtering.
 pub async fn range(tx: &mut TenantTx, actor: Actor, query: RangeQuery) -> Result<RangeReport> {
     actor.require(Capability::ViewStudio)?;
+    ensure_branch_exists(tx, query.branch_id).await?;
     let today = tx.studio_today().await?;
     let (from, to) = resolve_range(today, &query)?;
-    refresh_rollups(tx, from, to).await?;
 
     #[derive(sqlx::FromRow)]
     struct Row {
@@ -420,16 +452,69 @@ pub async fn range(tx: &mut TenantTx, actor: Actor, query: RangeQuery) -> Result
         collected_paise: i64,
         payments_count: i64,
     }
-    let rows = sqlx::query_as::<_, Row>(
-        "SELECT on_date, came, away, joined_count, left_count, collected_paise, payments_count
-           FROM daily_studio_rollups
-          WHERE on_date BETWEEN $1 AND $2
-          ORDER BY on_date",
-    )
-    .bind(from)
-    .bind(to)
-    .fetch_all(tx.conn())
-    .await?;
+    let rows = if let Some(bid) = query.branch_id {
+        sqlx::query_as::<_, Row>(
+            "WITH cal AS (
+               SELECT d::date AS on_date
+                 FROM generate_series($1::date, $2::date, interval '1 day') AS d
+             )
+             SELECT cal.on_date,
+                    coalesce((
+                      SELECT count(*) FROM attendance a
+                        JOIN sessions s ON s.org_id = a.org_id AND s.id = a.session_id
+                        JOIN batches b ON b.org_id = s.org_id AND b.id = s.batch_id
+                       WHERE a.org_id = $3 AND s.on_date = cal.on_date AND b.branch_id = $4
+                         AND a.status IN ('present', 'late')
+                    ), 0)::bigint AS came,
+                    coalesce((
+                      SELECT count(*) FROM attendance a
+                        JOIN sessions s ON s.org_id = a.org_id AND s.id = a.session_id
+                        JOIN batches b ON b.org_id = s.org_id AND b.id = s.batch_id
+                       WHERE a.org_id = $3 AND s.on_date = cal.on_date AND b.branch_id = $4
+                         AND a.status IN ('absent', 'excused')
+                    ), 0)::bigint AS away,
+                    coalesce((
+                      SELECT count(*) FROM students st
+                       WHERE st.org_id = $3 AND st.branch_id = $4 AND st.joined_on = cal.on_date
+                    ), 0)::bigint AS joined_count,
+                    coalesce((
+                      SELECT count(*) FROM students st
+                       WHERE st.org_id = $3 AND st.branch_id = $4 AND st.left_on = cal.on_date
+                    ), 0)::bigint AS left_count,
+                    coalesce((
+                      SELECT sum(p.amount_paise) FROM payments p
+                        JOIN students st ON st.org_id = p.org_id AND st.id = p.student_id
+                       WHERE p.org_id = $3 AND st.branch_id = $4 AND p.voided_at IS NULL
+                         AND p.received_on = cal.on_date
+                    ), 0)::bigint AS collected_paise,
+                    coalesce((
+                      SELECT count(*) FROM payments p
+                        JOIN students st ON st.org_id = p.org_id AND st.id = p.student_id
+                       WHERE p.org_id = $3 AND st.branch_id = $4 AND p.voided_at IS NULL
+                         AND p.received_on = cal.on_date
+                    ), 0)::bigint AS payments_count
+               FROM cal
+              ORDER BY cal.on_date",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(tx.org_id())
+        .bind(bid)
+        .fetch_all(tx.conn())
+        .await?
+    } else {
+        refresh_rollups(tx, from, to).await?;
+        sqlx::query_as::<_, Row>(
+            "SELECT on_date, came, away, joined_count, left_count, collected_paise, payments_count
+               FROM daily_studio_rollups
+              WHERE on_date BETWEEN $1 AND $2
+              ORDER BY on_date",
+        )
+        .bind(from)
+        .bind(to)
+        .fetch_all(tx.conn())
+        .await?
+    };
 
     let days: Vec<DaySummary> = rows
         .iter()
@@ -466,12 +551,30 @@ pub async fn range(tx: &mut TenantTx, actor: Actor, query: RangeQuery) -> Result
     };
 
     let dues = if actor.role.can(Capability::ManageFees) {
-        let fs = fees::summary(tx, actor).await?;
-        Some(DuesSummary {
-            due_paise: fs.due_paise,
-            overdue_paise: fs.overdue_paise,
-            students_owing: fs.students_owing,
-        })
+        if let Some(bid) = query.branch_id {
+            let ov = fees::student_fee_dashboard(
+                tx,
+                actor,
+                fees::FeeOverviewQuery {
+                    branch_id: Some(bid),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let overdue_paise: i64 = ov.items.iter().map(|i| i.overdue_paise).sum();
+            Some(DuesSummary {
+                due_paise: ov.pending_recovery_paise,
+                overdue_paise,
+                students_owing: ov.pending_students,
+            })
+        } else {
+            let fs = fees::summary(tx, actor).await?;
+            Some(DuesSummary {
+                due_paise: fs.due_paise,
+                overdue_paise: fs.overdue_paise,
+                students_owing: fs.students_owing,
+            })
+        }
     } else {
         None
     };
@@ -489,6 +592,167 @@ pub async fn range(tx: &mut TenantTx, actor: Actor, query: RangeQuery) -> Result
     })
 }
 
+/// Month-wise comparative studio roll-up over the last `months` (1..=12),
+/// optionally filtered by `branch_id`, with role gating on financial totals.
+pub async fn monthly_rollup(
+    tx: &mut TenantTx,
+    actor: Actor,
+    months: i64,
+    branch_id: Option<Uuid>,
+) -> Result<Vec<MonthlyRollup>> {
+    actor.require(Capability::ViewStudio)?;
+    if !(1..=12).contains(&months) {
+        return Err(Error::Invalid("Pick between 1 and 12 months.".into()));
+    }
+    ensure_branch_exists(tx, branch_id).await?;
+    let today = tx.studio_today().await?;
+    let tz: String = sqlx::query_scalar("SELECT timezone FROM organizations WHERE id = $1")
+        .bind(tx.org_id())
+        .fetch_one(tx.conn())
+        .await?;
+
+    let mut cur_y = today.year();
+    let mut cur_m = u8::from(today.month());
+    let cur_first = Date::from_calendar_date(cur_y, today.month(), 1).unwrap();
+    for _ in 1..months {
+        if cur_m == 1 {
+            cur_y -= 1;
+            cur_m = 12;
+        } else {
+            cur_m -= 1;
+        }
+    }
+    let start_month = time::Month::try_from(cur_m).unwrap();
+    let start_first = Date::from_calendar_date(cur_y, start_month, 1).unwrap();
+
+    #[derive(sqlx::FromRow)]
+    struct RollupRow {
+        month_key: String,
+        came: i64,
+        away: i64,
+        joined: i64,
+        left: i64,
+        new_leads: i64,
+        converted_leads: i64,
+        billed_paise: i64,
+        collected_paise: i64,
+        pending_paise: i64,
+    }
+
+    let can_fees = actor.role.can(Capability::ManageFees);
+    let can_fin = actor.role.can(Capability::ViewFinancials);
+    let rows = sqlx::query_as::<_, RollupRow>(
+        "WITH months AS (
+           SELECT m_start::date AS m_start,
+                  (m_start + interval '1 month' - interval '1 day')::date AS m_end
+             FROM generate_series($1::date, $2::date, interval '1 month') AS m_start
+         )
+         SELECT to_char(m.m_start, 'YYYY-MM') AS month_key,
+                coalesce((
+                  SELECT count(*) FROM attendance a
+                    JOIN sessions s ON s.org_id = a.org_id AND s.id = a.session_id
+                    JOIN batches b ON b.org_id = s.org_id AND b.id = s.batch_id
+                   WHERE a.org_id = $3 AND s.on_date BETWEEN m.m_start AND m.m_end
+                     AND ($4::uuid IS NULL OR b.branch_id = $4)
+                     AND a.status IN ('present', 'late')
+                ), 0)::bigint AS came,
+                coalesce((
+                  SELECT count(*) FROM attendance a
+                    JOIN sessions s ON s.org_id = a.org_id AND s.id = a.session_id
+                    JOIN batches b ON b.org_id = s.org_id AND b.id = s.batch_id
+                   WHERE a.org_id = $3 AND s.on_date BETWEEN m.m_start AND m.m_end
+                     AND ($4::uuid IS NULL OR b.branch_id = $4)
+                     AND a.status IN ('absent', 'excused')
+                ), 0)::bigint AS away,
+                coalesce((
+                  SELECT count(*) FROM students st
+                   WHERE st.org_id = $3 AND ($4::uuid IS NULL OR st.branch_id = $4)
+                     AND st.joined_on BETWEEN m.m_start AND m.m_end
+                ), 0)::bigint AS joined,
+                coalesce((
+                  SELECT count(*) FROM students st
+                   WHERE st.org_id = $3 AND ($4::uuid IS NULL OR st.branch_id = $4)
+                     AND st.left_on BETWEEN m.m_start AND m.m_end
+                ), 0)::bigint AS \"left\",
+                coalesce((
+                  SELECT count(*) FROM studio_leads sl
+                   WHERE sl.org_id = $3 AND ($4::uuid IS NULL OR sl.branch_id = $4)
+                     AND (sl.created_at AT TIME ZONE $5)::date BETWEEN m.m_start AND m.m_end
+                ), 0)::bigint AS new_leads,
+                coalesce((
+                  SELECT count(*) FROM studio_leads sl
+                   WHERE sl.org_id = $3 AND ($4::uuid IS NULL OR sl.branch_id = $4)
+                     AND sl.status = 'converted'
+                     AND (coalesce(sl.converted_at, sl.updated_at) AT TIME ZONE $5)::date BETWEEN m.m_start AND m.m_end
+                ), 0)::bigint AS converted_leads,
+                coalesce((
+                  SELECT sum(greatest(0, c.amount_paise - coalesce((
+                    SELECT sum(ca.amount_paise) FROM charge_adjustments ca
+                     WHERE ca.org_id = c.org_id AND ca.charge_id = c.id
+                  ), 0)))
+                    FROM charges c
+                    JOIN students st ON st.org_id = c.org_id AND st.id = c.student_id
+                   WHERE c.org_id = $3 AND c.voided_at IS NULL
+                     AND ($4::uuid IS NULL OR st.branch_id = $4)
+                     AND coalesce(c.period_start, date_trunc('month', c.due_on)::date) = m.m_start
+                ), 0)::bigint AS billed_paise,
+                coalesce((
+                  SELECT sum(p.amount_paise)
+                    FROM payments p
+                    JOIN students st ON st.org_id = p.org_id AND st.id = p.student_id
+                   WHERE p.org_id = $3 AND p.voided_at IS NULL
+                     AND ($4::uuid IS NULL OR st.branch_id = $4)
+                     AND p.received_on BETWEEN m.m_start AND m.m_end
+                ), 0)::bigint AS collected_paise,
+                coalesce((
+                  SELECT sum(greatest(0,
+                    c.amount_paise
+                    - coalesce((SELECT sum(ca.amount_paise) FROM charge_adjustments ca WHERE ca.org_id = c.org_id AND ca.charge_id = c.id), 0)
+                    - coalesce((SELECT sum(pa.amount_paise) FROM payment_allocations pa WHERE pa.org_id = c.org_id AND pa.charge_id = c.id), 0)
+                  ))
+                    FROM charges c
+                    JOIN students st ON st.org_id = c.org_id AND st.id = c.student_id
+                   WHERE c.org_id = $3 AND c.voided_at IS NULL
+                     AND ($4::uuid IS NULL OR st.branch_id = $4)
+                     AND coalesce(c.period_start, date_trunc('month', c.due_on)::date) = m.m_start
+                ), 0)::bigint AS pending_paise
+           FROM months m
+          ORDER BY m.m_start",
+    )
+    .bind(start_first)
+    .bind(cur_first)
+    .bind(tx.org_id())
+    .bind(branch_id)
+    .bind(&tz)
+    .fetch_all(tx.conn())
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let total = r.came + r.away;
+            let attendance_rate_percent = if total > 0 {
+                ((r.came as f64 / total as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            MonthlyRollup {
+                month: r.month_key,
+                came: r.came,
+                away: r.away,
+                attendance_rate_percent,
+                joined: r.joined,
+                left: r.left,
+                new_leads: r.new_leads,
+                converted_leads: r.converted_leads,
+                billed_paise: can_fees.then_some(r.billed_paise),
+                collected_paise: can_fin.then_some(r.collected_paise),
+                pending_paise: can_fees.then_some(r.pending_paise),
+            }
+        })
+        .collect())
+}
+
 /// Prefix formula-trigger characters (`=`, `+`, `-`, `@`, `\t`, `\r`) to
 /// prevent spreadsheet DDE / formula injection in exported CSV files.
 pub fn sanitize_csv_cell(raw: &str) -> String {
@@ -502,121 +766,217 @@ pub fn sanitize_csv_cell(raw: &str) -> String {
     }
 }
 
-/// Export role-gated, formula-safe CSV reports.
+/// Build formula-safe CSV export reports (no 200-row truncation).
 pub async fn export_csv(
     tx: &mut TenantTx,
     actor: Actor,
     kind: ExportKind,
     query: RangeQuery,
 ) -> Result<String> {
+    let table = build_export_table(tx, actor, kind, query).await?;
+    table.to_csv()
+}
+
+/// Build an Excel `.xlsx` workbook export matching [`export_csv`].
+pub async fn export_xlsx(
+    tx: &mut TenantTx,
+    actor: Actor,
+    kind: ExportKind,
+    query: RangeQuery,
+) -> Result<Vec<u8>> {
+    let table = build_export_table(tx, actor, kind, query).await?;
+    table.to_xlsx()
+}
+
+pub(crate) struct ExportTable {
+    pub sheet_name: &'static str,
+    pub headers: Vec<&'static str>,
+    pub rows: Vec<Vec<String>>,
+}
+
+impl ExportTable {
+    pub(crate) fn to_csv(&self) -> Result<String> {
+        let mut wtr = csv::Writer::from_writer(Vec::new());
+        wtr.write_record(&self.headers)
+            .map_err(|_| Error::Invalid("CSV export failed.".into()))?;
+        for row in &self.rows {
+            let safe: Vec<String> = row.iter().map(|c| sanitize_csv_cell(c)).collect();
+            wtr.write_record(&safe)
+                .map_err(|_| Error::Invalid("CSV export failed.".into()))?;
+        }
+        let bytes = wtr
+            .into_inner()
+            .map_err(|_| Error::Invalid("CSV export failed.".into()))?;
+        String::from_utf8(bytes).map_err(|_| Error::Invalid("CSV export failed.".into()))
+    }
+
+    pub(crate) fn to_xlsx(&self) -> Result<Vec<u8>> {
+        let mut book = rust_xlsxwriter::Workbook::new();
+        let ws = book.add_worksheet();
+        let _ = ws.set_name(self.sheet_name);
+        let bold = rust_xlsxwriter::Format::new().set_bold();
+        for (c, h) in self.headers.iter().enumerate() {
+            ws.write_string_with_format(0, c as u16, *h, &bold)
+                .map_err(|_| Error::Invalid("Excel export failed.".into()))?;
+        }
+        for (r_idx, row) in self.rows.iter().enumerate() {
+            let row_u32 = (r_idx + 1) as u32;
+            for (c_idx, cell) in row.iter().enumerate() {
+                // Keep text cells formula-safe when exported to spreadsheets.
+                let safe = sanitize_csv_cell(cell);
+                ws.write_string(row_u32, c_idx as u16, &safe)
+                    .map_err(|_| Error::Invalid("Excel export failed.".into()))?;
+            }
+        }
+        book.save_to_buffer()
+            .map_err(|_| Error::Invalid("Excel export failed.".into()))
+    }
+}
+
+const MAX_EXPORT_ROWS: usize = 20_000;
+
+async fn build_export_table(
+    tx: &mut TenantTx,
+    actor: Actor,
+    kind: ExportKind,
+    query: RangeQuery,
+) -> Result<ExportTable> {
     let today = tx.studio_today().await?;
     let (from, to) = resolve_range(today, &query)?;
-    let mut wtr = csv::Writer::from_writer(Vec::new());
 
     match kind {
         ExportKind::Attendance => {
             let report = range(tx, actor, query).await?;
-            wtr.write_record(["date", "came", "away", "joined", "left"])
-                .map_err(|_| Error::Invalid("CSV export failed.".into()))?;
-            for d in report.days {
-                wtr.write_record([
-                    d.date.to_string(),
-                    d.came.to_string(),
-                    d.away.to_string(),
-                    d.joined.to_string(),
-                    d.left.to_string(),
-                ])
-                .map_err(|_| Error::Invalid("CSV export failed.".into()))?;
-            }
+            let rows = report
+                .days
+                .into_iter()
+                .map(|d| {
+                    vec![
+                        d.date.to_string(),
+                        d.came.to_string(),
+                        d.away.to_string(),
+                        d.joined.to_string(),
+                        d.left.to_string(),
+                    ]
+                })
+                .collect();
+            Ok(ExportTable {
+                sheet_name: "Attendance",
+                headers: vec!["date", "came", "away", "joined", "left"],
+                rows,
+            })
         }
         ExportKind::Payments => {
             actor.require(Capability::ViewFinancials)?;
-            let pmts = fees::payments(
-                tx,
-                actor,
-                fees::PaymentsQuery {
-                    from: Some(from),
-                    to: Some(to),
-                    limit: Some(200),
-                    offset: Some(0),
-                },
-            )
-            .await?;
-            wtr.write_record([
-                "receipt_no",
-                "received_on",
-                "student_name",
-                "amount_inr",
-                "method",
-                "reference",
-                "status",
-            ])
-            .map_err(|_| Error::Invalid("CSV export failed.".into()))?;
-            for p in pmts.items {
-                let amt = format!("{:.2}", p.amount_paise as f64 / 100.0);
-                let method_str = match p.method {
-                    fees::PaymentMethod::Cash => "cash",
-                    fees::PaymentMethod::Upi => "upi",
-                    fees::PaymentMethod::Card => "card",
-                    fees::PaymentMethod::BankTransfer => "bank_transfer",
-                    fees::PaymentMethod::Cheque => "cheque",
-                    fees::PaymentMethod::Other => "other",
-                };
-                wtr.write_record([
-                    p.receipt_no.to_string(),
-                    p.received_on.to_string(),
-                    sanitize_csv_cell(&p.student_name),
-                    amt,
-                    method_str.to_string(),
-                    sanitize_csv_cell(p.reference.as_deref().unwrap_or("")),
-                    if p.voided_at.is_some() {
-                        "cancelled"
-                    } else {
-                        "active"
+            let mut rows = Vec::new();
+            let mut offset = 0i64;
+            loop {
+                let page = fees::payments(
+                    tx,
+                    actor,
+                    fees::PaymentsQuery {
+                        from: Some(from),
+                        to: Some(to),
+                        limit: Some(200),
+                        offset: Some(offset),
+                    },
+                )
+                .await?;
+                let fetched = page.items.len() as i64;
+                for p in page.items {
+                    let amt = format!("{:.2}", p.amount_paise as f64 / 100.0);
+                    let method_str = match p.method {
+                        fees::PaymentMethod::Cash => "cash",
+                        fees::PaymentMethod::Upi => "upi",
+                        fees::PaymentMethod::Card => "card",
+                        fees::PaymentMethod::BankTransfer => "bank_transfer",
+                        fees::PaymentMethod::Cheque => "cheque",
+                        fees::PaymentMethod::Other => "other",
+                    };
+                    rows.push(vec![
+                        p.receipt_no.to_string(),
+                        p.received_on.to_string(),
+                        p.student_name,
+                        amt,
+                        method_str.to_string(),
+                        p.reference.unwrap_or_default(),
+                        if p.voided_at.is_some() {
+                            "cancelled"
+                        } else {
+                            "active"
+                        }
+                        .to_string(),
+                    ]);
+                    if rows.len() >= MAX_EXPORT_ROWS {
+                        break;
                     }
-                    .to_string(),
-                ])
-                .map_err(|_| Error::Invalid("CSV export failed.".into()))?;
+                }
+                offset += fetched;
+                if fetched == 0 || offset >= page.total || rows.len() >= MAX_EXPORT_ROWS {
+                    break;
+                }
             }
+            Ok(ExportTable {
+                sheet_name: "Payments",
+                headers: vec![
+                    "receipt_no",
+                    "received_on",
+                    "student_name",
+                    "amount_inr",
+                    "method",
+                    "reference",
+                    "status",
+                ],
+                rows,
+            })
         }
         ExportKind::Dues => {
             actor.require(Capability::ManageFees)?;
-            let dues = fees::dues(
-                tx,
-                actor,
-                fees::DuesQuery {
-                    branch_id: None,
-                    limit: Some(200),
-                    offset: Some(0),
-                    ..fees::DuesQuery::default()
-                },
-            )
-            .await?;
-            wtr.write_record([
-                "student_name",
-                "branch",
-                "due_inr",
-                "overdue_inr",
-                "oldest_due_on",
-            ])
-            .map_err(|_| Error::Invalid("CSV export failed.".into()))?;
-            for d in dues.items {
-                wtr.write_record([
-                    sanitize_csv_cell(&d.student_name),
-                    sanitize_csv_cell(d.branch_name.as_deref().unwrap_or("")),
-                    format!("{:.2}", d.due_paise as f64 / 100.0),
-                    format!("{:.2}", d.overdue_paise as f64 / 100.0),
-                    d.oldest_due_on.to_string(),
-                ])
-                .map_err(|_| Error::Invalid("CSV export failed.".into()))?;
+            let mut rows = Vec::new();
+            let mut offset = 0i64;
+            loop {
+                let page = fees::dues(
+                    tx,
+                    actor,
+                    fees::DuesQuery {
+                        branch_id: query.branch_id,
+                        limit: Some(200),
+                        offset: Some(offset),
+                        ..fees::DuesQuery::default()
+                    },
+                )
+                .await?;
+                let fetched = page.items.len() as i64;
+                for d in page.items {
+                    rows.push(vec![
+                        d.student_name,
+                        d.branch_name.unwrap_or_default(),
+                        format!("{:.2}", d.due_paise as f64 / 100.0),
+                        format!("{:.2}", d.overdue_paise as f64 / 100.0),
+                        d.oldest_due_on.to_string(),
+                    ]);
+                    if rows.len() >= MAX_EXPORT_ROWS {
+                        break;
+                    }
+                }
+                offset += fetched;
+                if fetched == 0 || offset >= page.total || rows.len() >= MAX_EXPORT_ROWS {
+                    break;
+                }
             }
+            Ok(ExportTable {
+                sheet_name: "Dues",
+                headers: vec![
+                    "student_name",
+                    "branch",
+                    "due_inr",
+                    "overdue_inr",
+                    "oldest_due_on",
+                ],
+                rows,
+            })
         }
     }
-
-    let bytes = wtr
-        .into_inner()
-        .map_err(|_| Error::Invalid("CSV export failed.".into()))?;
-    String::from_utf8(bytes).map_err(|_| Error::Invalid("CSV export failed.".into()))
 }
 
 async fn compose_morning_summary(tx: &mut TenantTx, today: Date) -> Result<String> {

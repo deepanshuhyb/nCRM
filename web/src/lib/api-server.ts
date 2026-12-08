@@ -14,24 +14,32 @@ import type {
   BillingInvoiceDetail,
   BillingSummary,
   Branch,
+  CallCampaign,
+  CallLog,
   Conversation,
   Credits,
   DayAttendance,
   DueRow,
+  EntityMessages,
   EventDetail,
   FailedWebhookDelivery,
+  FeeOverviewSummary,
+  FeeStatusFilter,
   FeesReport,
   FeesSummary,
+  LeadAnalytics,
   Me,
   MeetingCount,
   MessageWallet,
   MessagingSettings,
   MonthStudents,
+  MonthlyRollup,
   MorningSummarySettings,
   Page,
   ParentalConsent,
   PaymentsList,
   Plan,
+  QuickReply,
   RangeReport,
   RazorpaySettings,
   Receipt,
@@ -39,6 +47,7 @@ import type {
   Room,
   SessionDetail,
   SessionSummary,
+  StaffLeaveItem,
   StaffMember,
   StudentAttendance,
   StudentBreak,
@@ -52,7 +61,10 @@ import type {
   StudioLead,
   StudioWebhook,
   Summary,
+  TeacherAttendanceSummary,
+  TelephonySettings,
   Thread,
+  TrialSessionOption,
   WaTemplate,
 } from "@/lib/types";
 
@@ -255,6 +267,42 @@ export const getRazorpaySettings = (): Promise<RazorpaySettings> =>
 export const getFeeReminders = (): Promise<ReminderOverview> =>
   apiGet<ReminderOverview>("/fees/reminders");
 
+export function getFeeOverview(query: {
+  month?: string;
+  status?: FeeStatusFilter;
+  branchId?: string;
+  q?: string;
+} = {}): Promise<FeeOverviewSummary> {
+  const params = new URLSearchParams();
+  if (query.month && /^\d{4}-\d{2}$/.test(query.month)) params.set("month", query.month);
+  if (query.status && query.status !== "all") params.set("status", query.status);
+  if (query.branchId && UUID.test(query.branchId)) params.set("branch_id", query.branchId);
+  if (query.q) params.set("q", query.q.slice(0, 80));
+  const qs = params.toString();
+  return apiGet<FeeOverviewSummary>(`/fees/overview${qs ? `?${qs}` : ""}`);
+}
+
+export function getTeacherSummary(query: {
+  from?: string;
+  to?: string;
+  branchId?: string;
+} = {}): Promise<TeacherAttendanceSummary> {
+  const params = new URLSearchParams();
+  if (query.from && /^\d{4}-\d{2}-\d{2}$/.test(query.from)) params.set("from", query.from);
+  if (query.to && /^\d{4}-\d{2}-\d{2}$/.test(query.to)) params.set("to", query.to);
+  if (query.branchId && UUID.test(query.branchId)) params.set("branch_id", query.branchId);
+  const qs = params.toString();
+  return apiGet<TeacherAttendanceSummary>(`/attendance/teachers/summary${qs ? `?${qs}` : ""}`);
+}
+
+export function listTeacherLeaves(query: { from?: string; to?: string } = {}): Promise<StaffLeaveItem[]> {
+  const params = new URLSearchParams();
+  if (query.from && /^\d{4}-\d{2}-\d{2}$/.test(query.from)) params.set("from", query.from);
+  if (query.to && /^\d{4}-\d{2}-\d{2}$/.test(query.to)) params.set("to", query.to);
+  const qs = params.toString();
+  return apiGet<StaffLeaveItem[]>(`/attendance/teachers/leaves${qs ? `?${qs}` : ""}`);
+}
+
 // --------------------------------------------------------------- reports
 
 /** Marks per day across the studio for the last `days` days, oldest first. */
@@ -270,12 +318,21 @@ export const getFeesReport = (): Promise<FeesReport> => apiGet<FeesReport>("/rep
 export const getClassHistory = (batchId: string): Promise<MeetingCount[]> =>
   apiGet<MeetingCount[]>(`/batches/${encodeURIComponent(batchId)}/history`);
 
-export function getRangeReport(query: { from?: string; to?: string } = {}): Promise<RangeReport> {
+export function getRangeReport(query: { from?: string; to?: string; branchId?: string } = {}): Promise<RangeReport> {
   const params = new URLSearchParams();
   if (query.from && /^\d{4}-\d{2}-\d{2}$/.test(query.from)) params.set("from", query.from);
   if (query.to && /^\d{4}-\d{2}-\d{2}$/.test(query.to)) params.set("to", query.to);
+  if (query.branchId && UUID.test(query.branchId)) params.set("branch_id", query.branchId);
   const qs = params.toString();
   return apiGet<RangeReport>(`/reports/range${qs ? `?${qs}` : ""}`);
+}
+
+export function getReportMonthlyRollup(query: { months?: number; branchId?: string } = {}): Promise<MonthlyRollup[]> {
+  const params = new URLSearchParams();
+  if (query.months) params.set("months", String(query.months));
+  if (query.branchId && UUID.test(query.branchId)) params.set("branch_id", query.branchId);
+  const qs = params.toString();
+  return apiGet<MonthlyRollup[]>(`/reports/monthly-rollup${qs ? `?${qs}` : ""}`);
 }
 
 export const getMorningSummary = (): Promise<MorningSummarySettings> =>
@@ -287,6 +344,11 @@ export const listInbox = (): Promise<Conversation[]> => apiGet<Conversation[]>("
 export const getThread = (id: string): Promise<Thread> => apiGet<Thread>(`/inbox/${encodeURIComponent(id)}`);
 export const getMessagingSettings = (): Promise<MessagingSettings> => apiGet<MessagingSettings>("/messaging/settings");
 export const listTemplates = (): Promise<WaTemplate[]> => apiGet<WaTemplate[]>("/messaging/templates");
+export const listQuickReplies = (): Promise<QuickReply[]> => apiGet<QuickReply[]>("/inbox/quick-replies");
+export const getStudentMessages = (id: string): Promise<EntityMessages> =>
+  apiGet<EntityMessages>(`/students/${encodeURIComponent(id)}/messages`);
+export const getLeadMessages = (id: string): Promise<EntityMessages> =>
+  apiGet<EntityMessages>(`/leads/${encodeURIComponent(id)}/messages`);
 export const getMessageWallet = (): Promise<MessageWallet> => apiGet<MessageWallet>("/messaging/wallet");
 
 // -------------------------------------------------------- compliance & events
@@ -308,15 +370,34 @@ export const getBilling = (): Promise<BillingSummary> => apiGet<BillingSummary>(
 export const getBillingInvoice = (id: string): Promise<BillingInvoiceDetail> =>
   apiGet<BillingInvoiceDetail>(`/billing/invoices/${encodeURIComponent(id)}`);
 export const listLeads = (): Promise<StudioLead[]> => apiGet<StudioLead[]>("/leads");
+export const getLeadAnalytics = (branchId?: string): Promise<LeadAnalytics> =>
+  apiGet<LeadAnalytics>(branchId ? `/leads/analytics?branch_id=${encodeURIComponent(branchId)}` : "/leads/analytics");
+export const listTrialSessions = (branchId?: string): Promise<TrialSessionOption[]> =>
+  apiGet<TrialSessionOption[]>(
+    branchId ? `/leads/trial-sessions?branch_id=${encodeURIComponent(branchId)}` : "/leads/trial-sessions",
+  );
 export const listApiKeys = (): Promise<ApiKey[]> => apiGet<ApiKey[]>("/integrations/api-keys");
 export const listWebhooks = (): Promise<StudioWebhook[]> =>
   apiGet<StudioWebhook[]>("/integrations/webhooks");
 export const listFailedWebhookDeliveries = (): Promise<FailedWebhookDelivery[]> =>
   apiGet<FailedWebhookDelivery[]>("/integrations/webhooks/failures");
 
+// ------------------------------------------------------------------ Calling
+
+export const getTelephonySettings = (): Promise<TelephonySettings> =>
+  apiGet<TelephonySettings>("/studio/telephony");
+
+export const listCallLogs = (limit = 50): Promise<CallLog[]> =>
+  apiGet<CallLog[]>(`/calls/logs?limit=${encodeURIComponent(String(limit))}`);
+
+export const listCallCampaigns = (): Promise<CallCampaign[]> =>
+  apiGet<CallCampaign[]>("/calls/campaigns");
+
 export type PublicStudioInfo = {
   slug: string;
   studio_name: string;
+  branches: { id: string; name: string }[];
+  styles: string[];
 };
 
 /** Unauthenticated public lookup for the hosted `/inquire/[slug]` lead page. */

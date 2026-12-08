@@ -62,9 +62,13 @@ describe("apiTarget", () => {
     expect(apiTarget(API, ["students", "0b8f3e1c-1f2a-4c3d-9e8f-123456789abc", "credits", "take-back"], "")?.pathname).toBe(
       "/students/0b8f3e1c-1f2a-4c3d-9e8f-123456789abc/credits/take-back",
     );
-    for (const top of ["batches", "billing", "bookings", "breaks", "contacts", "events", "integrations", "leads", "onboarding", "plans", "rooms", "enrollments", "studio"]) {
+    for (const top of ["batches", "billing", "bookings", "breaks", "calls", "contacts", "events", "integrations", "leads", "onboarding", "plans", "rooms", "enrollments", "studio"]) {
       expect(apiTarget(API, [top], "")?.pathname).toBe(`/${top}`);
     }
+    expect(apiTarget(API, ["calls", "dial"], "")?.pathname).toBe("/calls/dial");
+    expect(apiTarget(API, ["calls", "ringing"], "")?.pathname).toBe("/calls/ringing");
+    expect(apiTarget(API, ["calls", "campaigns"], "")?.pathname).toBe("/calls/campaigns");
+    expect(apiTarget(API, ["studio", "telephony"], "")?.pathname).toBe("/studio/telephony");
     expect(apiTarget(API, ["onboarding", "whatsapp", "auth-url"], "?redirect_uri=https://app.ncrm.test/studio")?.pathname).toBe(
       "/onboarding/whatsapp/auth-url",
     );
@@ -85,6 +89,11 @@ describe("apiTarget", () => {
     expect(apiTarget(API, ["public", "other", "x"], "")).toBeNull();
     expect(apiTarget(API, ["contacts", "0b8f3e1c-1f2a-4c3d-9e8f-123456789abc", "merge"], "")?.pathname).toBe(
       "/contacts/0b8f3e1c-1f2a-4c3d-9e8f-123456789abc/merge",
+    );
+    expect(apiTarget(API, ["leads", "export"], "?format=xlsx")?.toString()).toBe(`${API}/leads/export?format=xlsx`);
+    expect(apiTarget(API, ["leads", "import", "preview"], "")?.pathname).toBe("/leads/import/preview");
+    expect(apiTarget(API, ["leads", "import", "template"], "?format=csv")?.toString()).toBe(
+      `${API}/leads/import/template?format=csv`,
     );
   });
 
@@ -134,6 +143,7 @@ describe("apiTarget", () => {
     const id = "0b8f3e1c-1f2a-4c3d-9e8f-123456789abc";
     expect(apiTarget(API, ["inbox", "start"], "")?.pathname).toBe("/inbox/start");
     expect(apiTarget(API, ["inbox", id, "template"], "")?.pathname).toBe(`/inbox/${id}/template`);
+    expect(apiTarget(API, ["inbox", id, "link-contact"], "")?.pathname).toBe(`/inbox/${id}/link-contact`);
     expect(apiTarget(API, ["inbox", "media", id], "")?.pathname).toBe(`/inbox/media/${id}`);
     expect(apiTarget(API, ["messaging", "ai"], "")?.pathname).toBe("/messaging/ai");
     expect(apiTarget(API, ["messaging", "templates", id], "")?.pathname).toBe(`/messaging/templates/${id}`);
@@ -278,6 +288,11 @@ describe("upload limits at the gateway", async () => {
   it("gives only the import paths more room", () => {
     expect(maxBodyBytes(["students", "import"])).toBe(MAX_UPLOAD_BYTES);
     expect(maxBodyBytes(["students", "import", "preview"])).toBe(MAX_UPLOAD_BYTES);
+    expect(maxBodyBytes(["leads", "import"])).toBe(MAX_UPLOAD_BYTES);
+    expect(maxBodyBytes(["leads", "import", "preview"])).toBe(MAX_UPLOAD_BYTES);
+    expect(maxBodyBytes(["inbox", "0b8f3e1c-1f2a-4c3d-9e8f-123456789abc", "media"])).toBe(MAX_UPLOAD_BYTES);
+    expect(maxBodyBytes(["inbox", "0b8f3e1c-1f2a-4c3d-9e8f-123456789abc", "reply"])).toBe(MAX_BODY_BYTES);
+    expect(maxBodyBytes(["leads"])).toBe(MAX_BODY_BYTES);
     expect(maxBodyBytes(["students"])).toBe(MAX_BODY_BYTES);
     expect(maxBodyBytes(["students", "0b8f3e1c-1f2a-4c3d-9e8f-123456789abc"])).toBe(MAX_BODY_BYTES);
   });

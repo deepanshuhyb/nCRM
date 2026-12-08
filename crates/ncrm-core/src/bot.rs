@@ -79,6 +79,16 @@ pub struct StudentFacts {
     pub upcoming: Vec<SessionFact>,
 }
 
+/// Active fee plan shown to prospective leads/parents when asking about pricing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanFact {
+    pub name: String,
+    pub kind: crate::plans::PlanKind,
+    pub price_paise: i64,
+    pub classes: Option<i32>,
+    pub valid_days: Option<i32>,
+}
+
 /// Everything a reply may draw on, for one sender.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Facts {
@@ -89,6 +99,12 @@ pub struct Facts {
     pub students: Vec<StudentFacts>,
     /// The studio's weekly timetable: public, safe to tell anyone.
     pub timetable: Vec<String>,
+    /// Publicly offered active fee plans, safe to tell prospects and parents.
+    pub plans: Vec<PlanFact>,
+    /// Active branch names, safe to tell prospects and parents.
+    pub branches: Vec<String>,
+    /// Relative public trial/inquiry form path (`/inquire/<slug>`).
+    pub inquiry_url: Option<String>,
     /// Bookable sessions over the next 14 days (public schedule/capacity).
     pub bookable: Vec<SessionFact>,
     /// Set when the sender's number is an active team member.
@@ -178,29 +194,83 @@ fn class_lines(rows: Vec<SlotRow>) -> Vec<String> {
 
 /// Gather what may be said to whoever writes from `phone`.
 pub async fn facts(tx: &mut TenantTx, phone: &str) -> Result<Facts> {
+    let contact_arg = (!phone.trim().is_empty()).then_some(phone);
+    facts_for_sender(tx, contact_arg, None).await
+}
+
+async fn facts_for_sender(
+    tx: &mut TenantTx,
+    phone: Option<&str>,
+    fallback_contact_name: Option<&str>,
+) -> Result<Facts> {
+    let phone = phone.unwrap_or("");
     let today: Date = tx.studio_today().await?;
-    let studio: String = sqlx::query_scalar("SELECT name FROM organizations WHERE id = $1")
-        .bind(tx.org_id())
-        .fetch_one(tx.conn())
-        .await?;
-    let contact_name: Option<String> =
+    let (studio, slug): (String, String) =
+        sqlx::query_as("SELECT name, slug FROM organizations WHERE id = $1")
+            .bind(tx.org_id())
+            .fetch_one(tx.conn())
+            .await?;
+    let inquiry_url = if slug.is_empty() {
+        None
+    } else {
+        Some(format!("/inquire/{slug}"))
+    };
+    let branches: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM branches WHERE active ORDER BY lower(name) LIMIT 20")
+            .fetch_all(tx.conn())
+            .await?;
+    type PlanRow = (
+        String,
+        crate::plans::PlanKind,
+        i64,
+        Option<i32>,
+        Option<i32>,
+    );
+    let plan_rows: Vec<PlanRow> = sqlx::query_as(
+        "SELECT name, kind, price_paise, classes, valid_days
+               FROM plans
+              WHERE active
+              ORDER BY kind, price_paise, lower(name)
+              LIMIT 20",
+    )
+    .fetch_all(tx.conn())
+    .await?;
+    let plans: Vec<PlanFact> = plan_rows
+        .into_iter()
+        .map(|(name, kind, price_paise, classes, valid_days)| PlanFact {
+            name,
+            kind,
+            price_paise,
+            classes,
+            valid_days,
+        })
+        .collect();
+    let contact_name: Option<String> = if phone.is_empty() {
+        fallback_contact_name.map(|s| s.to_string())
+    } else {
         sqlx::query_scalar("SELECT name FROM contacts WHERE phone = $1")
             .bind(phone)
             .fetch_optional(tx.conn())
-            .await?;
+            .await?
+            .or_else(|| fallback_contact_name.map(|s| s.to_string()))
+    };
 
     // Their students who haven't left.
-    let theirs: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT s.id, s.name
-           FROM contacts k
-           JOIN student_contacts sc ON sc.org_id = k.org_id AND sc.contact_id = k.id
-           JOIN students s ON s.org_id = sc.org_id AND s.id = sc.student_id
-          WHERE k.phone = $1 AND s.status <> 'left'
-          ORDER BY s.name",
-    )
-    .bind(phone)
-    .fetch_all(tx.conn())
-    .await?;
+    let theirs: Vec<(Uuid, String)> = if phone.is_empty() {
+        vec![]
+    } else {
+        sqlx::query_as(
+            "SELECT s.id, s.name
+               FROM contacts k
+               JOIN student_contacts sc ON sc.org_id = k.org_id AND sc.contact_id = k.id
+               JOIN students s ON s.org_id = sc.org_id AND s.id = sc.student_id
+              WHERE k.phone = $1 AND s.status <> 'left'
+              ORDER BY s.name",
+        )
+        .bind(phone)
+        .fetch_all(tx.conn())
+        .await?
+    };
 
     let mut students = Vec::with_capacity(theirs.len());
     for (id, name) in theirs {
@@ -377,11 +447,14 @@ pub async fn facts(tx: &mut TenantTx, phone: &str) -> Result<Facts> {
         )
         .collect();
 
-    let staff_row: Option<(Uuid, String, StaffRole)> =
+    let staff_row: Option<(Uuid, String, StaffRole)> = if phone.is_empty() {
+        None
+    } else {
         sqlx::query_as("SELECT id, name, role FROM staff WHERE phone = $1 AND active")
             .bind(phone)
             .fetch_optional(tx.conn())
-            .await?;
+            .await?
+    };
     let staff = if let Some((staff_id, staff_name, role)) = staff_row {
         let any = role.can(Capability::MarkAnyAttendance);
         let rows: Vec<(Uuid, Uuid, String, Date, Time, Time)> = sqlx::query_as(
@@ -447,6 +520,9 @@ pub async fn facts(tx: &mut TenantTx, phone: &str) -> Result<Facts> {
         contact_name,
         students,
         timetable,
+        plans,
+        branches,
+        inquiry_url,
         bookable,
         staff,
     })
@@ -461,6 +537,8 @@ enum Ask {
     Hello,
     Classes,
     Fees,
+    Plans,
+    Trial,
     Credits,
     Absent,
     Book,
@@ -480,6 +558,8 @@ fn understand(text: &str, known: bool) -> Ask {
         ("3", true) => return Ask::Credits,
         ("4", true) => return Ask::Absent,
         ("5", true) | ("2", false) => return Ask::Team,
+        ("3", false) => return Ask::Plans,
+        ("4", false) => return Ask::Trial,
         ("6", true) => return Ask::Book,
         _ => {}
     }
@@ -534,10 +614,38 @@ fn understand(text: &str, known: bool) -> Ask {
     if known && has(&["fee", "due", "owe", "pending", "balance", "how much"]) {
         return Ask::Fees;
     }
+    if !known {
+        // Unknown contacts asking about a specific person's balance/debt always go to staff.
+        if has(&["owe", "balance", "pending", "overdue"]) {
+            return Ask::Unclear;
+        }
+        if has(&["trial", "demo", "book", "join", "enroll", "admission"]) {
+            return Ask::Trial;
+        }
+        if has(&[
+            "fee", "fees", "price", "pricing", "plan", "plans", "cost", "charge", "charges",
+            "tuition",
+        ]) {
+            return Ask::Plans;
+        }
+    }
     if has(&["class", "timetable", "schedule", "timing", "batch"]) {
         return Ask::Classes;
     }
     Ask::Unclear
+}
+
+fn describe_plan(p: &PlanFact) -> String {
+    match p.kind {
+        crate::plans::PlanKind::Monthly => format!("{}: {}/month", p.name, rupees(p.price_paise)),
+        crate::plans::PlanKind::Pack => {
+            let cls = p.classes.unwrap_or(1);
+            format!("{}: {} ({cls} classes)", p.name, rupees(p.price_paise))
+        }
+        crate::plans::PlanKind::DropIn => {
+            format!("{}: {} (drop-in)", p.name, rupees(p.price_paise))
+        }
+    }
 }
 
 fn menu(f: &Facts) -> String {
@@ -546,7 +654,9 @@ fn menu(f: &Facts) -> String {
         None => format!("Hi, this is {}.", f.studio),
     };
     if f.students.is_empty() {
-        format!("{hello} Reply with a number:\n1. Classes and timings\n2. Talk to the team")
+        format!(
+            "{hello} Reply with a number:\n1. Classes and timings\n2. Talk to the team\n3. Fee plans & trial classes"
+        )
     } else {
         format!(
             "{hello} Reply with a number:\n1. This week's classes\n2. Fees due\n3. Classes left on a pack\n4. Can't come to class\n5. Talk to the team\n6. Book a class"
@@ -642,6 +752,53 @@ pub fn menu_reply(f: &Facts, incoming: &str) -> BotReply {
         Ask::Absent => hand_over(
             "Thanks for telling us. Please send who it is and which class, and the team will note it.",
         ),
+        Ask::Plans if f.plans.is_empty() => {
+            hand_over("Fee details aren't listed here yet. Someone from the team will reply shortly.")
+        }
+        Ask::Plans => {
+            let lines = f
+                .plans
+                .iter()
+                .map(describe_plan)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut msg = format!("Fee plans at {}:\n{lines}", f.studio);
+            if !f.branches.is_empty() {
+                msg.push_str(&format!("\n\nBranches: {}", f.branches.join(", ")));
+            }
+            if let Some(ref url) = f.inquiry_url {
+                msg.push_str(&format!("\nRequest a trial or join here: {url}"));
+            }
+            say(msg)
+        }
+        Ask::Trial => {
+            let mut parts = vec![format!("We offer trial classes at {}!", f.studio)];
+            if !f.branches.is_empty() {
+                parts.push(format!("Branches: {}", f.branches.join(", ")));
+            }
+            if !f.plans.is_empty() {
+                let plan_lines = f
+                    .plans
+                    .iter()
+                    .take(4)
+                    .map(describe_plan)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                parts.push(format!("Fee plans:\n{plan_lines}"));
+            }
+            if !f.timetable.is_empty() {
+                parts.push(format!(
+                    "Classes:\n{}",
+                    f.timetable.iter().take(5).cloned().collect::<Vec<_>>().join("\n")
+                ));
+            }
+            if let Some(ref url) = f.inquiry_url {
+                parts.push(format!("Book your trial here: {url}"));
+                say(parts.join("\n\n"))
+            } else {
+                hand_over("Tell us your preferred style and branch, and our team will book a trial.")
+            }
+        }
         Ask::Book => say("Reply with 6 or 'book' in WhatsApp to see open sessions to book.".into()),
         Ask::Team => hand_over("Someone from the team will reply here."),
         Ask::Unclear => {
@@ -913,7 +1070,22 @@ impl Ai {
                 }
                 detail
             }
-            _ => "This number is not in the studio's records. Do not discuss any student, fee or payment. You may share the timetable below.".to_string(),
+            _ => {
+                let mut detail = "This number is not in the studio's records. Never disclose any enrolled student's name, balance, or record. You may share the studio's public timetable, active fee plans, branches, and trial inquiry link below.".to_string();
+                if let Some(ref url) = f.inquiry_url {
+                    detail.push_str(&format!("\nTrial & admission inquiry link: {url}"));
+                }
+                if !f.branches.is_empty() {
+                    detail.push_str(&format!("\nActive branches: {}", f.branches.join(", ")));
+                }
+                if !f.plans.is_empty() {
+                    detail.push_str("\nPublic fee plans:");
+                    for p in &f.plans {
+                        detail.push_str(&format!("\n  {}", describe_plan(p)));
+                    }
+                }
+                detail
+            }
         };
         let action_rule = if f.students.is_empty() {
             ""
@@ -1089,11 +1261,17 @@ pub async fn answer_with_secret(
     {
         return Ok(false);
     }
-    let (phone, state_json): (String, Option<serde_json::Value>) =
-        sqlx::query_as("SELECT phone, bot_state FROM conversations WHERE id = $1")
-            .bind(conversation_id)
-            .fetch_one(tx.conn())
-            .await?;
+    let (phone, external_handle, state_json): (
+        Option<String>,
+        Option<String>,
+        Option<serde_json::Value>,
+    ) = sqlx::query_as(
+        "SELECT phone, coalesce(profile_name, external_handle), bot_state
+           FROM conversations WHERE id = $1",
+    )
+    .bind(conversation_id)
+    .fetch_one(tx.conn())
+    .await?;
     let mut state: BotState = state_json
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
@@ -1117,7 +1295,7 @@ pub async fn answer_with_secret(
         return Ok(false);
     };
 
-    let facts = facts(&mut tx, &phone).await?;
+    let facts = facts_for_sender(&mut tx, phone.as_deref(), external_handle.as_deref()).await?;
     let platform_cfg = platform_ai.map(|a| a.config.as_ref());
     let resolved_ai = if mode == BotMode::Ai {
         messaging::studio_ai_config(&mut tx, secret, platform_cfg).await?
@@ -2050,6 +2228,9 @@ mod tests {
                 upcoming: vec![],
             }],
             timetable: vec!["Kathak: Tue 18:30–19:30 at Hauz Khas".into()],
+            plans: vec![],
+            branches: vec!["Hauz Khas".into()],
+            inquiry_url: Some("/inquire/rhythm-house".into()),
             bookable: vec![],
             staff: None,
         }
@@ -2119,8 +2300,39 @@ mod tests {
         let known = Ai::instructions(&family());
         assert!(known.contains("Aarav") && known.contains("₹2,500"));
         let unknown = Ai::instructions(&stranger());
-        assert!(!unknown.contains("Aarav") && !unknown.contains('₹'));
+        assert!(!unknown.contains("Aarav") && !unknown.contains("2,500"));
         assert!(unknown.contains("not in the studio's records"));
+    }
+
+    #[test]
+    fn stranger_with_plans_gets_public_pricing_and_inquiry_url_never_student_dues() {
+        let mut f = stranger();
+        f.plans.push(PlanFact {
+            name: "Monthly Kathak".into(),
+            kind: crate::plans::PlanKind::Monthly,
+            price_paise: 220_000,
+            classes: None,
+            valid_days: None,
+        });
+        let fees = menu_reply(&f, "What is the fee structure?");
+        assert!(!fees.needs_staff);
+        assert!(fees.text.contains("Monthly Kathak") && fees.text.contains("₹2,200"));
+        assert!(fees.text.contains("/inquire/rhythm-house"));
+        assert!(!fees.text.contains("Aarav") && !fees.text.contains("2,500"));
+
+        let owe = menu_reply(&f, "How much does Aarav owe?");
+        assert!(owe.needs_staff && !owe.text.contains('₹'));
+
+        let combined = menu_reply(
+            &f,
+            "Do you have a trial class and what are the fee details?",
+        );
+        assert!(
+            combined.text.contains("Monthly Kathak") && combined.text.contains("₹2,200"),
+            "trial+fee query should include plan prices: {}",
+            combined.text
+        );
+        assert!(combined.text.contains("/inquire/rhythm-house"));
     }
 
     #[test]

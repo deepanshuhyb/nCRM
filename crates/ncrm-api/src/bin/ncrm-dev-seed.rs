@@ -365,6 +365,8 @@ async fn main() -> anyhow::Result<()> {
             me,
             NewStudent {
                 name: n.into(),
+                email: None,
+                society: None,
                 date_of_birth: None,
                 branch_id: Some(branch["Hauz Khas"]),
                 notes: None,

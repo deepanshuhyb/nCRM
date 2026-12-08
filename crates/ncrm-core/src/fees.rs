@@ -2317,6 +2317,371 @@ pub async fn run_reminders(tx: &mut TenantTx) -> Result<ReminderCounts> {
     Ok(counts)
 }
 
+// ------------------------- unified student fee overview & month-wise recovery
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeeStatusFilter {
+    #[default]
+    All,
+    Paid,
+    Pending,
+    Overdue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudentFeeStatus {
+    Paid,
+    Pending,
+    Overdue,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FeeOverviewQuery {
+    #[serde(default)]
+    pub month: Option<String>,
+    #[serde(default)]
+    pub status: Option<FeeStatusFilter>,
+    #[serde(default)]
+    pub branch_id: Option<Uuid>,
+    #[serde(default)]
+    pub q: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StudentFeeOverviewRow {
+    pub student_id: Uuid,
+    pub student_name: String,
+    pub student_status: String,
+    pub branch_id: Option<Uuid>,
+    pub branch_name: Option<String>,
+    pub phone: Option<String>,
+    pub total_paise: i64,
+    pub paid_paise: i64,
+    pub pending_paise: i64,
+    pub overdue_paise: i64,
+    pub advance_paise: i64,
+    pub last_paid_on: Option<Date>,
+    pub status: StudentFeeStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FeeOverviewSummary {
+    pub month: Option<String>,
+    pub total_billed_paise: i64,
+    pub recovered_paise: i64,
+    pub pending_recovery_paise: i64,
+    pub recovery_percent: f64,
+    pub paid_students: i64,
+    pub pending_students: i64,
+    pub overdue_students: i64,
+    pub items: Vec<StudentFeeOverviewRow>,
+}
+
+fn parse_year_month(raw: Option<&str>) -> Result<(Option<String>, Option<Date>)> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty() && *s != "all") else {
+        return Ok((None, None));
+    };
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() != 2 || parts[0].len() != 4 || parts[1].len() != 2 {
+        return Err(Error::Invalid(
+            "Choose a valid month in YYYY-MM format.".into(),
+        ));
+    }
+    let year: i32 = parts[0]
+        .parse()
+        .map_err(|_| Error::Invalid("Choose a valid month in YYYY-MM format.".into()))?;
+    let month_num: u8 = parts[1]
+        .parse()
+        .map_err(|_| Error::Invalid("Choose a valid month in YYYY-MM format.".into()))?;
+    if !(2000..=2100).contains(&year) || !(1..=12).contains(&month_num) {
+        return Err(Error::Invalid(
+            "Choose a valid month in YYYY-MM format.".into(),
+        ));
+    }
+    let month = time::Month::try_from(month_num)
+        .map_err(|_| Error::Invalid("Choose a valid month in YYYY-MM format.".into()))?;
+    let first = Date::from_calendar_date(year, month, 1)
+        .map_err(|_| Error::Invalid("Choose a valid month in YYYY-MM format.".into()))?;
+    Ok((Some(format!("{year:04}-{month_num:02}")), Some(first)))
+}
+
+/// Unified fee recovery dashboard across all active students (plus non-active
+/// students with open balances/advances), supporting Red (Pending/Overdue) vs
+/// Green (Paid) status pills and month-wise fee recovery breakdown.
+pub async fn student_fee_dashboard(
+    tx: &mut TenantTx,
+    actor: Actor,
+    query: FeeOverviewQuery,
+) -> Result<FeeOverviewSummary> {
+    actor.require(Capability::ManageFees)?;
+    if let Some(bid) = query.branch_id {
+        let valid: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM branches WHERE id = $1)")
+                .bind(bid)
+                .fetch_one(tx.conn())
+                .await?;
+        if !valid {
+            return Err(Error::NotFound);
+        }
+    }
+    let (month_key, month_start) = parse_year_month(query.month.as_deref())?;
+    let q_clean = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if q_clean.is_some_and(|s| s.chars().count() > 80) {
+        return Err(Error::Invalid("Search for at most 80 characters.".into()));
+    }
+    let name_pattern = q_clean.map(|s| crate::students::escape_like(&s.to_lowercase()));
+    let digits: Option<String> = q_clean
+        .map(|s| s.chars().filter(char::is_ascii_digit).collect::<String>())
+        .filter(|d| d.len() >= 4);
+
+    ensure_current_month(tx).await?;
+    let today = tx.studio_today().await?;
+
+    #[derive(sqlx::FromRow)]
+    struct OverviewSqlRow {
+        student_id: Uuid,
+        student_name: String,
+        student_status: String,
+        branch_id: Option<Uuid>,
+        branch_name: Option<String>,
+        phone: Option<String>,
+        total_paise: i64,
+        paid_paise: i64,
+        overdue_paise: i64,
+        advance_paise: i64,
+        last_paid_on: Option<Date>,
+    }
+
+    let rows = sqlx::query_as::<_, OverviewSqlRow>(
+        "WITH filtered_charges AS (
+           SELECT c.org_id,
+                  c.student_id,
+                  c.due_on,
+                  greatest(0, c.amount_paise - coalesce((
+                      SELECT sum(ca.amount_paise) FROM charge_adjustments ca
+                       WHERE ca.org_id = c.org_id AND ca.charge_id = c.id
+                  ), 0)) AS effective_paise,
+                  coalesce((
+                      SELECT sum(pa.amount_paise) FROM payment_allocations pa
+                       WHERE pa.org_id = c.org_id AND pa.charge_id = c.id
+                  ), 0) AS alloc_paise
+             FROM charges c
+            WHERE c.voided_at IS NULL
+              AND ($1::date IS NULL OR coalesce(c.period_start, date_trunc('month', c.due_on)::date) = $1)
+         ),
+         student_charge_totals AS (
+           SELECT fc.org_id,
+                  fc.student_id,
+                  coalesce(sum(fc.effective_paise), 0)::bigint AS total_paise,
+                  coalesce(sum(least(fc.effective_paise, fc.alloc_paise)), 0)::bigint AS paid_paise,
+                  coalesce(sum(greatest(0, fc.effective_paise - fc.alloc_paise)) FILTER (WHERE fc.due_on < $2), 0)::bigint AS overdue_paise
+             FROM filtered_charges fc
+            GROUP BY fc.org_id, fc.student_id
+         ),
+         student_pay AS (
+           SELECT p.org_id,
+                  p.student_id,
+                  max(p.received_on) AS last_paid_on,
+                  coalesce(sum(greatest(0, p.amount_paise - coalesce((
+                      SELECT sum(pa.amount_paise) FROM payment_allocations pa
+                       WHERE pa.org_id = p.org_id AND pa.payment_id = p.id
+                  ), 0))), 0)::bigint AS advance_paise
+             FROM payments p
+            WHERE p.voided_at IS NULL
+            GROUP BY p.org_id, p.student_id
+         )
+         SELECT s.id AS student_id,
+                s.name AS student_name,
+                s.status::text AS student_status,
+                s.branch_id,
+                br.name AS branch_name,
+                (
+                  SELECT c.phone
+                    FROM student_contacts sc
+                    JOIN contacts c ON c.org_id = sc.org_id AND c.id = sc.contact_id
+                   WHERE sc.org_id = s.org_id AND sc.student_id = s.id
+                   ORDER BY sc.is_primary DESC, sc.contact_id
+                   LIMIT 1
+                ) AS phone,
+                coalesce(sct.total_paise, 0)::bigint AS total_paise,
+                coalesce(sct.paid_paise, 0)::bigint AS paid_paise,
+                coalesce(sct.overdue_paise, 0)::bigint AS overdue_paise,
+                coalesce(sp.advance_paise, 0)::bigint AS advance_paise,
+                sp.last_paid_on
+           FROM students s
+           LEFT JOIN branches br ON br.org_id = s.org_id AND br.id = s.branch_id
+           LEFT JOIN student_charge_totals sct ON sct.org_id = s.org_id AND sct.student_id = s.id
+           LEFT JOIN student_pay sp ON sp.org_id = s.org_id AND sp.student_id = s.id
+          WHERE ($3::uuid IS NULL OR s.branch_id = $3)
+            AND (
+              s.status = 'active'
+              OR coalesce(sct.total_paise, 0) > coalesce(sct.paid_paise, 0)
+              OR ($1::date IS NOT NULL AND coalesce(sct.total_paise, 0) > 0)
+              OR coalesce(sp.advance_paise, 0) > 0
+            )
+            AND (
+              $4::text IS NULL
+              OR lower(s.name) LIKE '%' || $4 || '%' ESCAPE '\\'
+              OR ($5::text IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM student_contacts x
+                      JOIN contacts c ON c.org_id = x.org_id AND c.id = x.contact_id
+                     WHERE x.org_id = s.org_id AND x.student_id = s.id
+                       AND c.phone LIKE '%' || $5 || '%'))
+            )
+          ORDER BY (coalesce(sct.total_paise, 0) - coalesce(sct.paid_paise, 0)) DESC,
+                   coalesce(sct.overdue_paise, 0) DESC,
+                   lower(s.name),
+                   s.id
+          LIMIT 2000",
+    )
+    .bind(month_start)
+    .bind(today)
+    .bind(query.branch_id)
+    .bind(&name_pattern)
+    .bind(&digits)
+    .fetch_all(tx.conn())
+    .await?;
+
+    let mut total_billed_paise = 0i64;
+    let mut recovered_paise = 0i64;
+    let mut pending_recovery_paise = 0i64;
+    let mut paid_students = 0i64;
+    let mut pending_students = 0i64;
+    let mut overdue_students = 0i64;
+
+    let status_filter = query.status.unwrap_or_default();
+    let mut items = Vec::with_capacity(rows.len());
+
+    for r in rows {
+        let pending_paise = (r.total_paise - r.paid_paise).max(0);
+        let st = if pending_paise == 0 {
+            StudentFeeStatus::Paid
+        } else if r.overdue_paise > 0 {
+            StudentFeeStatus::Overdue
+        } else {
+            StudentFeeStatus::Pending
+        };
+
+        total_billed_paise += r.total_paise;
+        recovered_paise += r.paid_paise;
+        pending_recovery_paise += pending_paise;
+        match st {
+            StudentFeeStatus::Paid => paid_students += 1,
+            StudentFeeStatus::Pending => pending_students += 1,
+            StudentFeeStatus::Overdue => {
+                pending_students += 1;
+                overdue_students += 1;
+            }
+        }
+
+        let include = match status_filter {
+            FeeStatusFilter::All => true,
+            FeeStatusFilter::Paid => st == StudentFeeStatus::Paid,
+            FeeStatusFilter::Pending => {
+                st == StudentFeeStatus::Pending || st == StudentFeeStatus::Overdue
+            }
+            FeeStatusFilter::Overdue => st == StudentFeeStatus::Overdue,
+        };
+        if include {
+            items.push(StudentFeeOverviewRow {
+                student_id: r.student_id,
+                student_name: r.student_name,
+                student_status: r.student_status,
+                branch_id: r.branch_id,
+                branch_name: r.branch_name,
+                phone: r.phone,
+                total_paise: r.total_paise,
+                paid_paise: r.paid_paise,
+                pending_paise,
+                overdue_paise: r.overdue_paise,
+                advance_paise: r.advance_paise,
+                last_paid_on: r.last_paid_on,
+                status: st,
+            });
+        }
+    }
+
+    let recovery_percent = if total_billed_paise > 0 {
+        ((recovered_paise as f64 / total_billed_paise as f64) * 1000.0).round() / 10.0
+    } else {
+        100.0
+    };
+
+    Ok(FeeOverviewSummary {
+        month: month_key,
+        total_billed_paise,
+        recovered_paise,
+        pending_recovery_paise,
+        recovery_percent,
+        paid_students,
+        pending_students,
+        overdue_students,
+        items,
+    })
+}
+
+fn fee_overview_table(ov: &FeeOverviewSummary) -> crate::reports::ExportTable {
+    let rows = ov
+        .items
+        .iter()
+        .map(|r| {
+            let status = match r.status {
+                StudentFeeStatus::Paid => "paid",
+                StudentFeeStatus::Pending => "pending",
+                StudentFeeStatus::Overdue => "overdue",
+            };
+            vec![
+                r.student_name.clone(),
+                r.branch_name.clone().unwrap_or_default(),
+                r.phone.clone().unwrap_or_default(),
+                format!("{:.2}", r.total_paise as f64 / 100.0),
+                format!("{:.2}", r.paid_paise as f64 / 100.0),
+                format!("{:.2}", r.pending_paise as f64 / 100.0),
+                format!("{:.2}", r.overdue_paise as f64 / 100.0),
+                format!("{:.2}", r.advance_paise as f64 / 100.0),
+                r.last_paid_on.map(|d| d.to_string()).unwrap_or_default(),
+                status.to_string(),
+            ]
+        })
+        .collect();
+    crate::reports::ExportTable {
+        sheet_name: "Fee Recovery",
+        headers: vec![
+            "student_name",
+            "branch",
+            "phone",
+            "total_fee_inr",
+            "amount_paid_inr",
+            "pending_balance_inr",
+            "overdue_inr",
+            "advance_inr",
+            "last_paid_on",
+            "status",
+        ],
+        rows,
+    }
+}
+
+pub async fn export_fee_overview_csv(
+    tx: &mut TenantTx,
+    actor: Actor,
+    query: FeeOverviewQuery,
+) -> Result<String> {
+    let ov = student_fee_dashboard(tx, actor, query).await?;
+    fee_overview_table(&ov).to_csv()
+}
+
+pub async fn export_fee_overview_xlsx(
+    tx: &mut TenantTx,
+    actor: Actor,
+    query: FeeOverviewQuery,
+) -> Result<Vec<u8>> {
+    let ov = student_fee_dashboard(tx, actor, query).await?;
+    fee_overview_table(&ov).to_xlsx()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

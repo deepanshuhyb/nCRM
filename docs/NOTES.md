@@ -16,6 +16,67 @@ Template:
 
 ---
 
+## 2026-12-08: Phase F — Server-side Cloud Telephony bridge, 5k bulk campaigns & WhatsApp Call pop-ups
+
+**Context:** Studios needed click-to-call outbound dialing, filtered bulk outbound calling campaigns (e.g., 3,000 of 5,000 leads), instant inbound PSTN/WhatsApp Voice caller pop-ups, and strict CSP compliance without browser WebRTC credentials.
+
+**What wasn't obvious:**
+- Putting external calling SDKs in the browser would break nCRM's strict `connect-src 'self'` Content Security Policy and expose provider auth tokens. Routing click-to-call and bulk campaigns server-side through the BFF + Rust API (`TestMode`, Twilio, Exotel, Ozonetel bridge) keeps credentials sealed under AES-256-GCM while keeping `next build` and CSP strict.
+- `call_logs.provider_call_sid` is nullable (e.g., manual test/failed dials) and uses a partial unique index `WHERE provider_call_sid IS NOT NULL`, so idempotent webhook upserts must specify the partial index predicate in `ON CONFLICT`.
+- In `scripts/ui-audit/flows.py` and `/calls`, using accessible `<button aria-pressed>` stage toggles and button actions in place of raw 13×13 `<input type="checkbox">` controls avoids small-target audit violations on touch viewports.
+- Telephony callbacks use `To` as the studio DID on inbound calls and `From` as the studio DID on outbound call status webhooks, so webhook routing checks both before verifying HMAC and recording `duration_secs`. Marking a call "Do Not Call" propagates `do_not_call` across all matching leads/contacts by phone and surfaces a `DND` badge on `/leads`.
+
+## 2026-12-08: Phase E — Two-way Instagram DM omnichannel inbox & partial unique identity constraints
+
+**Context:** Instagram prospects send DMs before sharing a phone number, and existing parents may write from Instagram without creating a duplicate contact key against their WhatsApp thread.
+
+**What wasn't obvious:**
+- Replacing `UNIQUE (org_id, phone)` on `conversations` with partial unique indexes scoped per channel (`WHERE channel = 'whatsapp' AND phone IS NOT NULL` and `WHERE channel = 'instagram' AND external_user_id IS NOT NULL`) lets staff later link a contact's mobile number onto an Instagram DM thread so `/students/{id}/messages` aggregates both without violating uniqueness, while keeping `ON CONFLICT (org_id, phone) WHERE channel = 'whatsapp' AND phone IS NOT NULL` explicit across WhatsApp queries.
+- Echo messages (`message.is_echo: true`) from Meta's Instagram Messaging webhook must be dropped on ingress so outbound Graph replies don't trigger self-reply loops.
+
+## 2026-12-08: Phase D — Chatbot public plan/trial knowledge, quick-reply templates & persistent Chatbox popover
+
+**Context:** Prospective leads asking WhatsApp bots about fee plans or trials needed clear public pricing and inquiry URLs without ever leaking student-specific balances, while human agents needed saved handover templates, outbound attachments, and a persistent top-right Chatbox across all pages.
+
+**What wasn't obvious:**
+- Next.js's `/api/*` BFF forwards query params cleanly while dropping non-allowlisted custom headers (`FORWARDED_REQUEST_HEADERS`), so `POST /inbox/[id]/media` passes `filename` and `caption` via query parameters and uses raw binary uploads (no `multipart/form-data`) consistent with `/leads/import`.
+- Unknown contacts asking `"how much does Aarav owe?"` must keep handing over to staff without sharing any rupee amounts, while `"fee structure"` or `"trial class"` returns public active plans, branches, and `/inquire/<slug>`.
+- Rendering a single `<ChatboxPopover>` instance above `<main>` prevents duplicate DOM triggers across mobile/desktop breakpoints and keeps 390px/820px/1400px viewports overflow-free.
+
+## 2026-12-08: Phase C — Teacher attendance summary, unified Red/Green fee recovery, and responsive grid rows
+
+**Context:** Nrityoddha needed a standalone Teacher Attendance module (instructor attendance & classes taught plus leave management), a Student Fee Dashboard uniting paid/green and pending/red students with month-wise recovery tracking, and branch-filtered automated roll-up reports.
+
+**What wasn't obvious:**
+- Putting HTML `<table>` elements inside `overflow-x-auto` triggers `audit.py`'s `wider-than-screen` check on 390px viewports when columns exceed viewport width. Rendering tabular dashboards with responsive single-DOM CSS Grid rows (`grid-cols-2 sm:grid-cols-6`) plus `whitespace-normal` keeps mobile, tablet, and desktop clean without horizontal scroll.
+- Flex container children like `<TravelLink>` inside flex headers normalize to `display: block` and fall below 40px height (`small-target`); wrapping nav/action links in `inline-flex min-h-[40px] items-center` satisfies all touch-target checks.
+- Matching sidebar/bottom-nav active state via prefix caused both `/attendance` and `/attendance/teachers` to highlight simultaneously when a sub-route was added; preferring the longest matching nav href avoids double-active nav states.
+
+**What we did:** Added `migrations/0022_staff_leaves_delete.sql`, teacher attendance summary + leave endpoints (`/attendance/teachers*`), unified `/fees/overview*`, `/reports/summary` & `/reports/monthly-rollup`, pure `fees-overview.ts` Red/Green helpers, and responsive dashboards on `/attendance/teachers`, `/fees`, and `/reports`.
+
+## 2026-12-08: Phase B — 7-stage Kanban pipeline, trial booking concurrency, and single-DOM responsive columns
+
+**Context:** Nrityoddha staff work leads visually left-to-right (`New Enquiry -> Qualified -> TRIAL BOOKED -> Trial Attended -> Follow Up -> Admission Confirmed | LOST`), book prospective students onto real upcoming class sessions with capacity enforcement, mark trial attendance directly from the class sheet, and inspect funnel & source attribution analytics.
+
+**What wasn't obvious:**
+- Global lock order across attendance/enrollments (`batches -> sessions`) meant `leads::book_trial` could deadlock if it locked `studio_leads` before checking session capacity. Extracting `attendance::session_summary_for_trial` ensures `book_trial` always locks `batches -> sessions -> studio_leads` in strict order while counting members + drop-ins + active `trial_booked` leads against capacity.
+- Rendering separate mobile and desktop Kanban containers (`xl:hidden` alongside `hidden xl:grid`) duplicates `<article>` cards in the DOM, breaking strict Playwright locators and accessibility helpers. Using one `<div role="tablist" className="xl:hidden">` switcher paired with a single 7-section `grid-cols-1 xl:grid-cols-7` where inactive mobile sections carry `hidden xl:flex` keeps a single DOM tree with zero duplicate cards and passes 390px/820px/1400px overflow audits without exemptions.
+- `FrontDesk` has `Capability::ManageStudents` (and can record a lead's `expected_revenue_paise`) but lacks `Capability::ViewFinancials`. `leads::analytics` computes stage/source pipeline sums conditionally on `ViewFinancials` so revenue totals stay hidden from Front Desk.
+
+**Consequences:** Instructors can mark their own class's scheduled trial prospects Attended/No-show on `/attendance/[id]` (auto-advancing `trial_booked -> trial_attended`) without gaining access to `/leads*`, while concurrent last-seat trial bookings race deterministically (`1` succeeds, `1` gets `409 Conflict`).
+
+## 2026-12-08: Phase A — 7-stage leads, nullable phones for email leads, and full paginated `.xlsx` exports
+
+**Context:** Nrityoddha requires 7 pipeline stages (`New Enquiry`, `Qualified`, `TRIAL BOOKED`, `Trial Attended`, `Follow Up`, `Admission Confirmed`, `LOST`), richer lead fields (Opportunity Name, Email, Expected Revenue, Priority, Residential Society, `Call` and `Email` sources), WhatsApp auto-lead capture, inbound Email-to-Lead, bulk lead CSV/XLSX import, student import extensions, and full `.xlsx`/CSV reporting without Pro gate lockouts on CRM lead exports.
+
+**What wasn't obvious:**
+- `studio_leads.phone` had `NOT NULL CHECK (phone ~ '^\+[1-9][0-9]{7,14}$')`, which would reject inbound Email-to-Lead enquiries that lack a phone number in the body. Migration `0020` drops `NOT NULL` while enforcing `studio_leads_contact_check` (`phone IS NOT NULL OR email IS NOT NULL OR external_lead_id IS NOT NULL`), and `leads::convert_to_student` prompts for/requires a mobile number before creating a `students`/`contacts` row.
+- `fees::dues` and `fees::payments` internally clamp `limit` to `200`, so `reports::export_csv` previously truncated exports at 200 rows; pagination (`offset += fetched`) now collects every page up to 20,000 rows and shares a single `ExportTable` builder with `rust_xlsxwriter`.
+- `integrations::sheets_feed(SheetsDataset::Attendance)` queried stale column names (`day`, `came_count`, `away_count`) against `daily_studio_rollups` (`on_date`, `came`, `away`); fixed with a regression test.
+- Extending `import.rs` with `Pack credits` cannot bypass `Capability::ManageClasses`: `FrontDesk` has `ManageStudents` & `ManageFees` but must not grant free credits via spreadsheet upload (`actor.require(Capability::ManageClasses)` enforced in `import::commit`).
+
+**Consequences:** Inbound WhatsApp senders auto-create `New Enquiry` leads once (skipping active student contacts and open leads), inbound email relays route via `orgs::studio_for_inbound_email` + deduplicated `inbound_email_events`, and `/leads/export` + `/reports/export?format=xlsx` produce formula-safe Excel workbooks.
+
 ## 2026-12-08: Env-gated temporary test credentials (remove before prod)
 
 **Context:** QA and staging testers needed a known temporary Email/Phone + Password login without manually running `ncrm-admin` or registering via OTP first, while keeping production locked down by default and keeping `/sign-in` UI clean.

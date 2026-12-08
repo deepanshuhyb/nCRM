@@ -136,6 +136,8 @@ pub(crate) async fn provision_in_tx(
     )
     .await?;
 
+    crate::messaging::seed_default_quick_replies(&mut tenant_tx).await?;
+
     Ok((org, owner, tenant_tx))
 }
 
@@ -471,4 +473,210 @@ pub async fn decrypted_waba_token(tx: &mut TenantTx, key: &[u8]) -> Result<Optio
             .flatten();
     enc.map(|bytes| crypto::open(key, tx.org_id(), "wa_waba_token", &bytes))
         .transpose()
+}
+
+/// Decrypt a studio's Instagram Messaging access token, falling back to its Meta
+/// Embedded Signup token if stored in `wa_access_token_encrypted`.
+pub async fn decrypted_ig_token(tx: &mut TenantTx, key: &[u8]) -> Result<Option<String>> {
+    let ig_enc: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT ig_access_token_enc FROM organizations WHERE id = $1")
+            .bind(tx.org_id())
+            .fetch_optional(tx.conn())
+            .await?
+            .flatten();
+    if let Some(bytes) = ig_enc {
+        return Ok(Some(crypto::open(key, tx.org_id(), "ig_token", &bytes)?));
+    }
+    decrypted_waba_token(tx, key).await
+}
+
+/// Connect or update a studio's Instagram Business channel identifiers (runs
+/// cross-tenant via pool so `ncrm-app` cannot claim another studio's IG account).
+pub async fn set_instagram_channel(
+    pool: &PgPool,
+    org_id: Uuid,
+    meta_page_id: Option<&str>,
+    ig_account_id: &str,
+    ig_username: Option<&str>,
+    access_token: Option<&str>,
+    key: &[u8],
+) -> Result<()> {
+    let ig_id = validate::required(ig_account_id, 64, "Instagram Account ID")?;
+    let page_id = validate::optional(meta_page_id.map(str::to_string), 64, "Meta Page ID")?;
+    let username = validate::optional(
+        ig_username.map(|u| u.trim_start_matches('@').to_string()),
+        128,
+        "Instagram handle",
+    )?;
+    let token_enc = access_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| crypto::seal(key, org_id, "ig_token", t))
+        .transpose()?;
+
+    let mut tx = pool.begin().await?;
+    let taken_ig: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM organizations WHERE ig_account_id = $1 AND id <> $2")
+            .bind(&ig_id)
+            .bind(org_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if taken_ig.is_some() {
+        return Err(Error::Conflict(
+            "That Instagram account already belongs to another studio.".into(),
+        ));
+    }
+    if let Some(ref pid) = page_id {
+        let taken_page: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM organizations WHERE meta_page_id = $1 AND id <> $2")
+                .bind(pid)
+                .bind(org_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if taken_page.is_some() {
+            return Err(Error::Conflict(
+                "That Meta Page ID already belongs to another studio.".into(),
+            ));
+        }
+    }
+    sqlx::query(
+        "UPDATE organizations
+            SET ig_account_id = $2,
+                meta_page_id = coalesce($3, meta_page_id),
+                ig_username = coalesce($4, ig_username),
+                ig_access_token_enc = coalesce($5, ig_access_token_enc)
+          WHERE id = $1",
+    )
+    .bind(org_id)
+    .bind(&ig_id)
+    .bind(&page_id)
+    .bind(&username)
+    .bind(&token_enc)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Disconnect a studio's Instagram Business identifiers and stored token.
+pub async fn clear_instagram_channel(pool: &PgPool, org_id: Uuid) -> Result<()> {
+    sqlx::query(
+        "UPDATE organizations
+            SET ig_account_id = NULL, ig_username = NULL, ig_access_token_enc = NULL
+          WHERE id = $1",
+    )
+    .bind(org_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+fn extract_email_addr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let candidate = if let (Some(start), Some(end)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+        if end > start + 1 {
+            &trimmed[start + 1..end]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    validate::optional_email(Some(candidate.to_string()))
+        .ok()
+        .flatten()
+}
+
+/// Resolve which studio owns an inbound email recipient address.
+///
+/// Cross-studio lookup (documented in `docs/ARCHITECTURE.md`): checks explicit
+/// `organizations.inbound_email_address` first, then plus-addressed `<local>+<slug>@...`
+/// or local-part `<slug>@...` studio handles. Returns `org_id` only.
+pub async fn studio_for_inbound_email(pool: &PgPool, recipient: &str) -> Result<Option<Uuid>> {
+    let Some(email) = extract_email_addr(recipient) else {
+        return Ok(None);
+    };
+    if let Some(org_id) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM organizations WHERE lower(inbound_email_address) = $1",
+    )
+    .bind(&email)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(Some(org_id));
+    }
+
+    let Some((local, _domain)) = email.split_once('@') else {
+        return Ok(None);
+    };
+    if let Some((_, slug_part)) = local.split_once('+') {
+        if let Ok(slug) = clean_slug(slug_part) {
+            if let Some(org_id) =
+                sqlx::query_scalar::<_, Uuid>("SELECT id FROM organizations WHERE slug = $1")
+                    .bind(&slug)
+                    .fetch_optional(pool)
+                    .await?
+            {
+                return Ok(Some(org_id));
+            }
+        }
+    }
+    if let Ok(slug) = clean_slug(local) {
+        return Ok(
+            sqlx::query_scalar::<_, Uuid>("SELECT id FROM organizations WHERE slug = $1")
+                .bind(&slug)
+                .fetch_optional(pool)
+                .await?,
+        );
+    }
+    Ok(None)
+}
+
+/// Owner-only helper to assign or clear the studio's dedicated inbound email-to-lead address.
+pub async fn set_inbound_email_address(
+    pool: &PgPool,
+    actor: Actor,
+    org_id: Uuid,
+    address: Option<&str>,
+) -> Result<Option<String>> {
+    actor.require(Capability::ManageBilling)?;
+    let clean = validate::optional_email(address.map(str::to_string))?;
+    let mut tx = pool.begin().await?;
+    if let Some(ref addr) = clean {
+        let taken: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM organizations WHERE lower(inbound_email_address) = $1 AND id <> $2",
+        )
+        .bind(addr)
+        .bind(org_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if taken.is_some() {
+            return Err(Error::Conflict(
+                "That inbound email address already belongs to another studio.".into(),
+            ));
+        }
+    }
+    sqlx::query("UPDATE organizations SET inbound_email_address = $2 WHERE id = $1")
+        .bind(org_id)
+        .bind(&clean)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL ROLE ncrm_app")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT set_config('app.org_id', $1, true)")
+        .bind(org_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO audit_log (org_id, actor_staff_id, action, entity, entity_id, detail)
+         VALUES ($1, $2, 'studio.inbound_email_updated', 'organization', $1, $3)",
+    )
+    .bind(org_id)
+    .bind(actor.staff_id)
+    .bind(json!({ "configured": clean.is_some() }))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(clean)
 }

@@ -104,7 +104,14 @@ export default async function AttendancePage({ searchParams }: PageProps<"/atten
             ) : null}
           </nav>
         }
-      />
+      >
+        <nav aria-label="Attendance views" className="segmented max-w-full flex-wrap">
+          <Link href="/attendance" aria-current="page">
+            Student attendance
+          </Link>
+          <Link href="/attendance/teachers">Teacher attendance</Link>
+        </nav>
+      </PageHeader>
 
       {running.length > 0 ? (
         <section aria-labelledby="day-title" className="hero flex flex-col gap-5 p-6 sm:p-7">

@@ -121,6 +121,20 @@ async fn main() -> anyhow::Result<()> {
                         tracing::error!(%err, "webhook delivery pass failed");
                     }
                 }
+                let call_key: &[u8] = webhook_key.as_ref().map_or(&[0u8; 32], |k| k.as_slice());
+                match jobs::advance_call_campaigns(&pool, call_key).await {
+                    Ok(cpass) if cpass.dialed > 0 || cpass.failed > 0 || !cpass.errors.is_empty() => {
+                        tracing::info!(
+                            studios = cpass.studios,
+                            dialed = cpass.dialed,
+                            skipped = cpass.skipped,
+                            failed = cpass.failed,
+                            "call campaign pass finished"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => tracing::error!(%err, "call campaign pass failed"),
+                }
             }
             _ = &mut stop => break,
         }

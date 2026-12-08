@@ -848,3 +848,269 @@ async fn inbound_media_proxy_ai_provider_switch_and_bounded_actions(pool: PgPool
     .await;
     assert_eq!(openai.auth.lock().unwrap()[0], "Bearer sk-own-key");
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn phase_d_quick_replies_media_and_message_logs_over_http(pool: PgPool) {
+    let org = seeded(&pool, "phase-d-api", NUMBER_ID).await;
+    let _other = seeded(&pool, "phase-d-other", "888000111").await;
+    branch(&pool, &org, "South").await;
+
+    #[derive(Clone, Default)]
+    struct CaptureAi {
+        prompts: Arc<Mutex<Vec<String>>>,
+    }
+    let ai_cap = CaptureAi::default();
+    let ai_router = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|State(st): State<CaptureAi>, Json(body): Json<Value>| async move {
+                let sys = body["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                st.prompts.lock().unwrap().push(sys);
+                Json(json!({
+                    "choices": [{ "message": { "content": "Monthly Contemporary is ₹2,400/month. Visit /inquire/phase-d-api!" } }]
+                }))
+            }),
+        )
+        .with_state(ai_cap.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, ai_router).await.unwrap() });
+
+    let app = TestApp::with_state(pool.clone(), test_security(), |state| {
+        state.webhook = Some(Arc::new(hook()));
+        state.allow_loopback_ai_base = true;
+    });
+
+    let (_, owner) = app.sign_in(&phone(OWNER, "phase-d-api")).await;
+    let (_, desk) = app.sign_in(&phone(DESK, "phase-d-api")).await;
+    let (_, teacher) = app.sign_in(&phone(TEACHER, "phase-d-api")).await;
+    let (_, outsider) = app.sign_in(&phone(OWNER, "phase-d-other")).await;
+
+    // 1. Create a public plan + AI mode for stranger fee inquiries.
+    app.call(
+        Method::POST,
+        "/plans",
+        Some(json!({ "name": "Monthly Contemporary", "kind": "monthly", "price_paise": 240_000 })),
+        Some(&owner),
+    )
+    .await;
+    app.call(
+        Method::PUT,
+        "/messaging/ai",
+        Some(json!({
+            "provider": "openai_compatible",
+            "model": "studio-llm",
+            "base_url": format!("http://127.0.0.1:{port}/v1"),
+            "api_key": "sk-test"
+        })),
+        Some(&owner),
+    )
+    .await;
+    app.call(
+        Method::PUT,
+        "/messaging/settings",
+        Some(json!({ "bot_mode": "ai" })),
+        Some(&owner),
+    )
+    .await;
+
+    let stranger_msg = delivery(
+        NUMBER_ID,
+        "919899900011",
+        "wamid.stranger1",
+        "What are your fees?",
+    );
+    assert_eq!(deliver(&app, &stranger_msg, None).await, StatusCode::OK);
+    wait_for(
+        &pool,
+        "SELECT count(*) FROM messages WHERE direction = 'out' AND author = 'bot'",
+        1,
+    )
+    .await;
+    let prompt_seen = ai_cap.prompts.lock().unwrap()[0].clone();
+    assert!(
+        prompt_seen.contains("Monthly Contemporary"),
+        "{prompt_seen}"
+    );
+    assert!(prompt_seen.contains("2,400"), "{prompt_seen}");
+    assert!(
+        prompt_seen.contains("/inquire/phase-d-api"),
+        "{prompt_seen}"
+    );
+    assert!(!prompt_seen.contains("Aarav"), "{prompt_seen}");
+
+    // 2. Quick-replies CRUD & role gating.
+    assert_eq!(
+        app.call(
+            Method::POST,
+            "/inbox/quick-replies",
+            Some(json!({ "title": "Fees", "category": "fees", "body": "Hi {{name}}" })),
+            Some(&desk)
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    let qr = app
+        .call(
+            Method::POST,
+            "/inbox/quick-replies",
+            Some(json!({ "title": "Fee Info", "category": "fees", "body": "Hi {{name}}, fee is ₹2,400 at {{studio}}" })),
+            Some(&owner),
+        )
+        .await;
+    assert_eq!(qr.status, StatusCode::CREATED, "{:?}", qr.json);
+    let qr_id = qr.json["id"].as_str().unwrap().to_string();
+
+    let list = app
+        .call(Method::GET, "/inbox/quick-replies", None, Some(&desk))
+        .await;
+    assert_eq!(list.status, StatusCode::OK);
+    assert!(list
+        .json
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == qr_id));
+
+    assert_eq!(
+        app.call(
+            Method::DELETE,
+            &format!("/inbox/quick-replies/{qr_id}"),
+            None,
+            Some(&outsider)
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // 3. Parent writes in -> staff uploads TestMode media & checks /students/{id}/messages & /leads/{id}/messages.
+    assert_eq!(
+        deliver(
+            &app,
+            &delivery(NUMBER_ID, PARENT, "wamid.p1", "Hello studio"),
+            None
+        )
+        .await,
+        StatusCode::OK
+    );
+    let inbox = app.call(Method::GET, "/inbox", None, Some(&desk)).await;
+    let parent_conv = inbox
+        .json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["phone"] == format!("+{PARENT}"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let bad_resp = app
+        .call_raw(
+            &format!("/inbox/{parent_conv}/media?filename=bad.html"),
+            b"<h1>x</h1>".to_vec(),
+            "text/html",
+            Some(&desk),
+        )
+        .await;
+    assert_eq!(bad_resp.status, StatusCode::BAD_REQUEST);
+
+    let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let ok_resp = app
+        .call_raw(
+            &format!("/inbox/{parent_conv}/media?filename=schedule.png&caption=Batch%20card"),
+            png.clone(),
+            "image/png",
+            Some(&desk),
+        )
+        .await;
+    assert_eq!(ok_resp.status, StatusCode::CREATED);
+    let ok_body = ok_resp.json;
+    let media_msg_id = ok_body["messages"].as_array().unwrap().last().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let dl_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/inbox/media/{media_msg_id}"))
+        .header(header::COOKIE, &desk)
+        .body(Body::empty())
+        .unwrap();
+    let dl_resp = app.router.clone().oneshot(dl_req).await.unwrap();
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    assert_eq!(
+        dl_resp.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        axum::body::to_bytes(dl_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+        png
+    );
+
+    let aarav_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM students WHERE org_id = $1 AND name = 'Aarav'")
+            .bind(org.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        app.call(
+            Method::GET,
+            &format!("/students/{aarav_id}/messages"),
+            None,
+            Some(&teacher)
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    let st_logs = app
+        .call(
+            Method::GET,
+            &format!("/students/{aarav_id}/messages"),
+            None,
+            Some(&desk),
+        )
+        .await;
+    assert_eq!(st_logs.status, StatusCode::OK);
+    assert_eq!(st_logs.json["threads"].as_array().unwrap().len(), 1);
+
+    let lead = app
+        .call(
+            Method::POST,
+            "/leads",
+            Some(json!({ "name": "Stranger Lead", "phone": "+919899900011" })),
+            Some(&desk),
+        )
+        .await;
+    let lead_id = lead.json["id"].as_str().unwrap().to_string();
+    let lead_logs = app
+        .call(
+            Method::GET,
+            &format!("/leads/{lead_id}/messages"),
+            None,
+            Some(&desk),
+        )
+        .await;
+    assert_eq!(lead_logs.status, StatusCode::OK);
+    assert_eq!(lead_logs.json["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        app.call(
+            Method::GET,
+            &format!("/leads/{lead_id}/messages"),
+            None,
+            Some(&outsider)
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
+}

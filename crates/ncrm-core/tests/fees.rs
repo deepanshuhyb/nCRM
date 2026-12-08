@@ -66,6 +66,7 @@ async fn new_student(t: &mut TenantTx, who: Actor, name: &str, branch: Option<Uu
             notes: None,
             joined_on: None,
             contacts: vec![],
+            ..Default::default()
         },
     )
     .await
@@ -198,6 +199,8 @@ async fn world(pool: &PgPool, slug: &str) -> World {
         chirag,
         StudentEdit {
             name: "Chirag".into(),
+            email: None,
+            society: None,
             date_of_birth: None,
             branch_id: Some(north),
             status: StudentStatus::Paused,
@@ -358,6 +361,8 @@ async fn monthly_fees_wait_until_switched_on_and_come_once_a_month(pool: PgPool)
         w.chirag,
         StudentEdit {
             name: "Chirag".into(),
+            email: None,
+            society: None,
             date_of_birth: None,
             branch_id: Some(w.north),
             status: StudentStatus::Active,
@@ -1238,6 +1243,8 @@ async fn send_receipt_whatsapp_and_message_wallet_metering(pool: PgPool) {
         desk,
         NewStudent {
             name: "Kavya".into(),
+            email: None,
+            society: None,
             date_of_birth: None,
             branch_id: None,
             notes: None,
@@ -1358,6 +1365,8 @@ async fn fee_reminder_schedule_escalation_and_fallback(pool: PgPool) {
         desk,
         NewStudent {
             name: "Dev".into(),
+            email: None,
+            society: None,
             date_of_birth: None,
             branch_id: None,
             notes: None,
@@ -1482,6 +1491,8 @@ async fn dues_filters_by_overdue_search_and_enforces_limits_and_rls(pool: PgPool
         me,
         NewStudent {
             name: "Priya Kapoor".into(),
+            email: None,
+            society: None,
             date_of_birth: None,
             branch_id: Some(w.north),
             notes: None,
@@ -1588,4 +1599,189 @@ async fn dues_filters_by_overdue_search_and_enforces_limits_and_rls(pool: PgPool
     .unwrap();
     assert_eq!(b_dues.total, 0);
     assert!(b_dues.items.is_empty());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn phase_c_unified_student_fee_dashboard_and_month_wise_recovery(pool: PgPool) {
+    use ncrm_core::fees::{FeeOverviewQuery, FeeStatusFilter, StudentFeeStatus};
+
+    let w = world(&pool, "phase-c-fees").await;
+    let other = world(&pool, "phase-c-fees-other").await;
+    let mut t = tx(&pool, &w).await;
+    let owner = actor(&w.owner);
+    let desk = actor(&w.desk);
+    let teacher = actor(&w.teacher);
+
+    let today = t.studio_today().await.unwrap();
+    let cur_month_first = Date::from_calendar_date(today.year(), today.month(), 1).unwrap();
+    let prev_month_last = cur_month_first - Duration::days(1);
+    let prev_month_due =
+        Date::from_calendar_date(prev_month_last.year(), prev_month_last.month(), 10).unwrap();
+    let cur_month_due =
+        Date::from_calendar_date(cur_month_first.year(), cur_month_first.month(), 25).unwrap();
+    let prev_month_key = format!(
+        "{:04}-{:02}",
+        prev_month_last.year(),
+        u8::from(prev_month_last.month())
+    );
+    let cur_month_key = format!(
+        "{:04}-{:02}",
+        cur_month_first.year(),
+        u8::from(cur_month_first.month())
+    );
+
+    let priya = new_student(&mut t, desk, "Priya Kapoor", None).await;
+    let asha = new_student(&mut t, desk, "Asha Paid", None).await;
+    let voided_kid = new_student(&mut t, desk, "Voided Only", None).await;
+
+    // Two-month charges on Priya (prev month + cur month), plus a voided charge on voided_kid.
+    fees::add_charge(
+        &mut t,
+        desk,
+        priya,
+        NewCharge {
+            description: "Prev month tuition".into(),
+            amount_paise: 200_000,
+            due_on: Some(prev_month_due),
+        },
+    )
+    .await
+    .unwrap();
+    fees::add_charge(
+        &mut t,
+        desk,
+        priya,
+        NewCharge {
+            description: "Cur month tuition".into(),
+            amount_paise: 200_000,
+            due_on: Some(cur_month_due),
+        },
+    )
+    .await
+    .unwrap();
+    let vc = fees::add_charge(
+        &mut t,
+        desk,
+        voided_kid,
+        NewCharge {
+            description: "Wrong fee".into(),
+            amount_paise: 100_000,
+            due_on: Some(cur_month_due),
+        },
+    )
+    .await
+    .unwrap();
+    fees::void_charge(
+        &mut t,
+        owner,
+        vc.charges[0].id,
+        Void {
+            reason: "Entered twice".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Priya pays ₹2,000: oldest-first allocation clears previous month completely, leaves current month pending.
+    fees::record_payment(
+        &mut t,
+        desk,
+        priya,
+        NewPayment {
+            amount_paise: 200_000,
+            method: PaymentMethod::Upi,
+            reference: Some("UTR-1".into()),
+            note: None,
+            received_on: Some(today),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Month filter prev_month_key: Priya has ₹2,000 total, ₹2,000 paid, ₹0 pending -> Green Paid!
+    let prev_ov = fees::student_fee_dashboard(
+        &mut t,
+        desk,
+        FeeOverviewQuery {
+            month: Some(prev_month_key),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(prev_ov.total_billed_paise, 200_000);
+    assert_eq!(prev_ov.recovered_paise, 200_000);
+    assert_eq!(prev_ov.pending_recovery_paise, 0);
+    let priya_prev = prev_ov
+        .items
+        .iter()
+        .find(|r| r.student_id == priya)
+        .unwrap();
+    assert_eq!(priya_prev.total_paise, 200_000);
+    assert_eq!(priya_prev.paid_paise, 200_000);
+    assert_eq!(priya_prev.pending_paise, 0);
+    assert_eq!(priya_prev.status, StudentFeeStatus::Paid);
+
+    // Month filter cur_month_key: Priya has ₹2,000 pending -> Red (Pending/Overdue), Asha -> Paid!
+    let cur_ov = fees::student_fee_dashboard(
+        &mut t,
+        desk,
+        FeeOverviewQuery {
+            month: Some(cur_month_key.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let priya_cur = cur_ov.items.iter().find(|r| r.student_id == priya).unwrap();
+    assert_eq!(priya_cur.pending_paise, 200_000);
+    assert_ne!(priya_cur.status, StudentFeeStatus::Paid);
+    let asha_cur = cur_ov.items.iter().find(|r| r.student_id == asha).unwrap();
+    assert_eq!(asha_cur.status, StudentFeeStatus::Paid);
+    assert_eq!(asha_cur.pending_paise, 0);
+
+    // Status pill filtering: Paid skips Priya; Pending includes Priya and skips Asha/Voided.
+    let paid_only = fees::student_fee_dashboard(
+        &mut t,
+        desk,
+        FeeOverviewQuery {
+            month: Some(cur_month_key.clone()),
+            status: Some(FeeStatusFilter::Paid),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(paid_only.items.iter().any(|r| r.student_id == asha));
+    assert!(paid_only.items.iter().any(|r| r.student_id == voided_kid));
+    assert!(!paid_only.items.iter().any(|r| r.student_id == priya));
+
+    let bad_month = fees::student_fee_dashboard(
+        &mut t,
+        desk,
+        FeeOverviewQuery {
+            month: Some("2026-13".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(bad_month, Error::Invalid(_)));
+
+    let instr_err = fees::student_fee_dashboard(&mut t, teacher, FeeOverviewQuery::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(instr_err, Error::Forbidden));
+
+    let foreign_branch_err = fees::student_fee_dashboard(
+        &mut t,
+        desk,
+        FeeOverviewQuery {
+            branch_id: Some(other.north),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(foreign_branch_err, Error::NotFound));
 }

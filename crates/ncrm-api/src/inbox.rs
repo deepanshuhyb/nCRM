@@ -1,22 +1,23 @@
 //! `/inbox/...` and `/messaging/settings`: the WhatsApp conversations
 //! staff read and answer, and how the bot is set.
 
-use axum::body::Body as HttpBody;
-use axum::extract::{Path, State};
+use axum::body::{Body as HttpBody, Bytes};
+use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ncrm_core::access::Capability;
 use ncrm_core::db::TenantTx;
 use ncrm_core::messaging::{
-    self, AiSettingsEdit, Conversation, MessageWallet, NewTemplate, Reply, SendTemplate, Settings,
-    SettingsEdit, StartConversation, Thread, TopUpWallet, WaTemplate,
+    self, AiSettingsEdit, Channel, Conversation, EntityMessages, LinkContact, MessageWallet,
+    NewQuickReply, NewTemplate, QuickReply, QuickReplyEdit, Reply, SendMedia, SendTemplate,
+    Settings, SettingsEdit, StartConversation, Thread, TopUpWallet, WaTemplate,
 };
 use ncrm_core::whatsapp::MessageSender;
 use uuid::Uuid;
 
 use crate::error::ApiError;
-use crate::extract::{parse_id, Body, Staff};
+use crate::extract::{parse_id, Body, Params, Staff};
 use crate::AppState;
 
 /// Send a studio's queued messages now, without making the request wait.
@@ -42,16 +43,38 @@ pub fn send_soon(state: &AppState, org_id: Uuid) {
     });
 }
 
+#[derive(serde::Deserialize)]
+pub struct InboxFilterQuery {
+    #[serde(default)]
+    pub channel: Option<Channel>,
+}
+
 /// `GET /inbox`: conversations, the ones waiting for a person first.
 pub async fn list(
     State(state): State<AppState>,
     who: Staff,
+    Params(q): Params<InboxFilterQuery>,
 ) -> Result<Json<Vec<Conversation>>, ApiError> {
     who.require(Capability::UseInbox)?;
     let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
-    let inbox = messaging::inbox(&mut tx, who.actor()).await?;
+    let inbox = messaging::inbox_filtered(&mut tx, who.actor(), q.channel).await?;
     tx.commit().await?;
     Ok(Json(inbox))
+}
+
+/// `POST /inbox/{id}/link-contact`: associate an E.164 phone onto an IG conversation.
+pub async fn link_contact(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+    Body(body): Body<LinkContact>,
+) -> Result<Json<Thread>, ApiError> {
+    who.require(Capability::UseInbox)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let thread = messaging::link_conversation_contact(&mut tx, who.actor(), id, body).await?;
+    tx.commit().await?;
+    Ok(Json(thread))
 }
 
 /// `GET /inbox/{id}`: one conversation. Opening it marks it read.
@@ -259,6 +282,184 @@ fn safe_attachment_filename(raw: Option<&str>, mime: &str) -> String {
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct MediaUploadQuery {
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub caption: Option<String>,
+}
+
+/// Raw binary upload extractor for `POST /inbox/{id}/media`. Refuses HTML form
+/// encodings just like `/students/import` (`multipart/form-data`,
+/// `application/x-www-form-urlencoded`, `text/plain`).
+pub struct MediaUpload {
+    pub mime_type: String,
+    pub bytes: Bytes,
+}
+
+impl<S> FromRequest<S> for MediaUpload
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let mime_type = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(
+            mime_type.as_str(),
+            "image/jpeg"
+                | "image/png"
+                | "image/webp"
+                | "application/pdf"
+                | "audio/mpeg"
+                | "audio/ogg"
+                | "video/mp4"
+        ) {
+            return Err(ApiError::Invalid(
+                "Allowed attachments: JPEG, PNG, WebP images, PDF, MP3/OGG audio, or MP4 video."
+                    .into(),
+            ));
+        }
+        let bytes = match Bytes::from_request(req, state).await {
+            Ok(b) => b,
+            Err(r) if r.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                return Err(ApiError::TooLarge)
+            }
+            Err(_) => {
+                return Err(ApiError::Invalid(
+                    "The attachment didn't arrive in one piece. Try again.".into(),
+                ))
+            }
+        };
+        if bytes.is_empty() || bytes.len() > messaging::MAX_OUTBOUND_MEDIA_BYTES {
+            return Err(if bytes.len() > messaging::MAX_OUTBOUND_MEDIA_BYTES {
+                ApiError::TooLarge
+            } else {
+                ApiError::Invalid("Choose a non-empty attachment.".into())
+            });
+        }
+        Ok(Self { mime_type, bytes })
+    }
+}
+
+/// `GET /inbox/quick-replies`: saved quick-reply templates ordered for staff handover.
+pub async fn list_quick_replies(
+    State(state): State<AppState>,
+    who: Staff,
+) -> Result<Json<Vec<QuickReply>>, ApiError> {
+    who.require(Capability::UseInbox)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let items = messaging::list_quick_replies(&mut tx, who.actor()).await?;
+    tx.commit().await?;
+    Ok(Json(items))
+}
+
+/// `POST /inbox/quick-replies`: create a saved quick-reply template.
+pub async fn create_quick_reply(
+    State(state): State<AppState>,
+    who: Staff,
+    Body(body): Body<NewQuickReply>,
+) -> Result<(StatusCode, Json<QuickReply>), ApiError> {
+    who.require(Capability::ManageMessaging)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let item = messaging::create_quick_reply(&mut tx, who.actor(), body).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+/// `PATCH /inbox/quick-replies/{id}`: edit an existing quick reply.
+pub async fn update_quick_reply(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+    Body(body): Body<QuickReplyEdit>,
+) -> Result<Json<QuickReply>, ApiError> {
+    who.require(Capability::ManageMessaging)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let item = messaging::update_quick_reply(&mut tx, who.actor(), id, body).await?;
+    tx.commit().await?;
+    Ok(Json(item))
+}
+
+/// `DELETE /inbox/quick-replies/{id}`
+pub async fn delete_quick_reply(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    who.require(Capability::ManageMessaging)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    messaging::delete_quick_reply(&mut tx, who.actor(), id).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /inbox/{id}/media?filename=&caption=`: upload and queue an attachment in-thread.
+pub async fn upload_media(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+    Query(query): Query<MediaUploadQuery>,
+    upload: MediaUpload,
+) -> Result<(StatusCode, Json<Thread>), ApiError> {
+    who.require(Capability::UseInbox)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let thread = messaging::send_media(
+        &mut tx,
+        who.actor(),
+        id,
+        SendMedia {
+            mime_type: upload.mime_type,
+            filename: query.filename.unwrap_or_default(),
+            caption: query.caption,
+            bytes: upload.bytes.to_vec(),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    send_soon(&state, who.0.org_id);
+    Ok((StatusCode::CREATED, Json(thread)))
+}
+
+/// `GET /students/{id}/messages`: communication log across linked contacts.
+pub async fn student_messages(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+) -> Result<Json<EntityMessages>, ApiError> {
+    who.require(Capability::ManageStudents)?;
+    who.require(Capability::UseInbox)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let logs = messaging::student_messages(&mut tx, who.actor(), id).await?;
+    tx.commit().await?;
+    Ok(Json(logs))
+}
+
+/// `GET /leads/{id}/messages`: communication log matching a lead's phone/channel.
+pub async fn lead_messages(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+) -> Result<Json<EntityMessages>, ApiError> {
+    who.require(Capability::UseInbox)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let logs = messaging::lead_messages(&mut tx, who.actor(), id).await?;
+    tx.commit().await?;
+    Ok(Json(logs))
+}
+
 /// `GET /inbox/media/{id}`: authenticated studio-scoped proxy for WhatsApp media.
 pub async fn media(
     State(state): State<AppState>,
@@ -270,23 +471,33 @@ pub async fn media(
     let key = state.auth.encryption_key();
     let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
     let (media_id, db_mime, filename) = messaging::media_info(&mut tx, who.actor(), id).await?;
-    let studio_token = ncrm_core::orgs::decrypted_waba_token(&mut tx, &key).await?;
+    let local_bytes = messaging::local_media_blob(&mut tx, who.actor(), id).await?;
+    let studio_token = if local_bytes.is_none() {
+        ncrm_core::orgs::decrypted_waba_token(&mut tx, &key).await?
+    } else {
+        None
+    };
     tx.commit().await?;
 
-    let MessageSender::Cloud(base_client) = &state.messages else {
-        return Err(ncrm_core::Error::Invalid(
-            "Media downloads are available once WhatsApp Cloud API is connected.".into(),
-        )
-        .into());
+    let (bytes, fetched_mime) = if let Some(bytes) = local_bytes {
+        (bytes, "application/octet-stream".to_string())
+    } else {
+        let MessageSender::Cloud(base_client) = &state.messages else {
+            return Err(ncrm_core::Error::Invalid(
+                "Media downloads are available once WhatsApp Cloud API is connected.".into(),
+            )
+            .into());
+        };
+        let client = match studio_token.as_deref() {
+            Some(tok) => base_client.with_token(tok),
+            None => base_client.clone(),
+        };
+        let downloaded = client.download_media(&media_id).await.map_err(|_| {
+            ncrm_core::Error::Invalid("Could not fetch media from WhatsApp right now.".into())
+        })?;
+        (downloaded.bytes, downloaded.mime_type)
     };
-    let client = match studio_token.as_deref() {
-        Some(tok) => base_client.with_token(tok),
-        None => base_client.clone(),
-    };
-    let downloaded = client.download_media(&media_id).await.map_err(|_| {
-        ncrm_core::Error::Invalid("Could not fetch media from WhatsApp right now.".into())
-    })?;
-    let raw_mime = db_mime.unwrap_or(downloaded.mime_type);
+    let raw_mime = db_mime.unwrap_or(fetched_mime);
     let inline = is_safe_inline_mime(&raw_mime);
     let content_type = if inline {
         raw_mime.as_str()
@@ -317,7 +528,7 @@ pub async fn media(
         }
     }
     Ok(resp
-        .body(HttpBody::from(downloaded.bytes))
+        .body(HttpBody::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }
 

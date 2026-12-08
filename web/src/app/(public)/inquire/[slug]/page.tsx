@@ -15,5 +15,12 @@ export default async function PublicInquiryPage({
   const { slug } = await params;
   const studio = await getPublicStudio(slug);
   if (!studio) notFound();
-  return <InquireForm slug={studio.slug} studioName={studio.studio_name} />;
+  return (
+    <InquireForm
+      slug={studio.slug}
+      studioName={studio.studio_name}
+      branches={studio.branches ?? []}
+      styles={studio.styles ?? []}
+    />
+  );
 }

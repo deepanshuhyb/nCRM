@@ -103,6 +103,8 @@ async fn studio(pool: &PgPool, slug: &str) -> (Uuid, Actor) {
         me,
         NewStudent {
             name: "Bela".into(),
+            email: None,
+            society: None,
             date_of_birth: None,
             branch_id: None,
             notes: None,

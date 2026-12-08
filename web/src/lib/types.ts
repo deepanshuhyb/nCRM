@@ -137,6 +137,8 @@ export type Student = {
   org_id: string;
   branch_id: string | null;
   name: string;
+  email: string | null;
+  society: string | null;
   date_of_birth: string | null;
   status: StudentStatus;
   notes: string | null;
@@ -300,6 +302,10 @@ export type ImportPreviewRow = {
   name: string;
   outcome: ImportOutcome;
   notes: string[];
+  email: string | null;
+  society: string | null;
+  opening_balance_paise: number | null;
+  pack_credits: number | null;
   branch_name: string | null;
   class_name: string | null;
   plan_name: string | null;
@@ -383,11 +389,36 @@ export type RosterMark = {
   absences_in_a_row: number;
 };
 
+export type SessionTrial = {
+  lead_id: string;
+  name: string;
+  phone: string | null;
+  interested_style: string | null;
+  status: LeadStatus;
+  trial_outcome: "pending" | "attended" | "no_show" | string;
+};
+
+export type TrialSessionOption = {
+  id: string;
+  batch_id: string;
+  batch_name: string;
+  branch_id: string;
+  branch_name: string;
+  style: string | null;
+  on_date: string;
+  starts_at: string;
+  ends_at: string;
+  instructor_name: string | null;
+  capacity: number | null;
+  spots_taken: number;
+};
+
 export type SessionDetail = SessionSummary & {
   can_mark: boolean;
   has_marks: boolean;
   roster: RosterMark[] | null;
   bookings: SessionBooking[] | null;
+  trials: SessionTrial[] | null;
 };
 
 export type BookingOutcome = {
@@ -574,6 +605,68 @@ export type FeesSummary = {
   collected_this_month_paise: number | null;
 };
 
+export type FeeStatusFilter = "all" | "paid" | "pending" | "overdue";
+export type StudentFeeStatus = "paid" | "pending" | "overdue";
+
+export type StudentFeeOverviewRow = {
+  student_id: string;
+  student_name: string;
+  student_status: string;
+  branch_id: string | null;
+  branch_name: string | null;
+  phone: string | null;
+  total_paise: number;
+  paid_paise: number;
+  pending_paise: number;
+  overdue_paise: number;
+  advance_paise: number;
+  last_paid_on: string | null;
+  status: StudentFeeStatus;
+};
+
+export type FeeOverviewSummary = {
+  month: string | null;
+  total_billed_paise: number;
+  recovered_paise: number;
+  pending_recovery_paise: number;
+  recovery_percent: number;
+  paid_students: number;
+  pending_students: number;
+  overdue_students: number;
+  items: StudentFeeOverviewRow[];
+};
+
+export type TeacherSummaryRow = {
+  staff_id: string;
+  staff_name: string;
+  role: string;
+  branch_id: string | null;
+  branch_name: string | null;
+  scheduled_sessions: number;
+  taught_count: number;
+  absent_count: number;
+  unmarked_count: number;
+  substituted_in_count: number;
+  distinct_days_taught: number;
+  leave_days: number;
+};
+
+export type TeacherAttendanceSummary = {
+  from: string;
+  to: string;
+  instructors: TeacherSummaryRow[];
+};
+
+export type StaffLeaveItem = {
+  id: string;
+  staff_id: string;
+  staff_name: string;
+  leave_date: string;
+  reason: string | null;
+  status: string;
+  created_at: string;
+};
+
 export type PaymentsList = {
   from: string;
   to: string;
@@ -626,6 +719,20 @@ export type RangeReport = {
   } | null;
 };
 
+export type MonthlyRollup = {
+  month: string;
+  came: number;
+  away: number;
+  attendance_rate_percent: number;
+  joined: number;
+  left: number;
+  new_leads: number;
+  converted_leads: number;
+  billed_paise: number | null;
+  collected_paise: number | null;
+  pending_paise: number | null;
+};
+
 export type MorningSummarySettings = {
   enabled: boolean;
   preview: string;
@@ -647,10 +754,16 @@ export type WaTemplate = {
   created_at: string;
 };
 
+export type InboxChannel = "whatsapp" | "instagram";
+
 export type Conversation = {
   id: string;
-  /** With the plus: "+919811100001". */
-  phone: string;
+  channel: InboxChannel;
+  /** With the plus: "+919811100001". Nullable for unlinked Instagram DMs. */
+  phone: string | null;
+  external_user_id: string | null;
+  external_handle: string | null;
+  lead_id: string | null;
   /** The studio's own name for this number, when it is a contact. */
   contact_name: string | null;
   /** The name they use on WhatsApp. Shown only when we have no contact. */
@@ -691,6 +804,21 @@ export type ChatMessage = {
 
 export type Thread = Conversation & { messages: ChatMessage[] };
 
+export type QuickReplyCategory = "fees" | "trial" | "schedule" | "general";
+
+export type QuickReply = {
+  id: string;
+  title: string;
+  category: QuickReplyCategory;
+  body: string;
+  sort_order: number;
+  created_at: string;
+};
+
+export type EntityMessages = {
+  threads: Thread[];
+};
+
 export type MessagingSettings = {
   /** The studio has a WhatsApp number. */
   connected: boolean;
@@ -706,6 +834,10 @@ export type MessagingSettings = {
   has_own_ai_key: boolean;
   has_studio_waba_token: boolean;
   meta_token_expired: boolean;
+  ig_connected: boolean;
+  ig_account_id: string | null;
+  ig_username: string | null;
+  meta_page_id: string | null;
   waiting: number;
 };
 
@@ -830,8 +962,15 @@ export type BillingInvoiceDetail = {
   gst_rate_bps: number;
 };
 
-export type LeadSource = "form" | "instagram" | "meta_lead_ad" | "whatsapp" | "walk_in";
-export type LeadStatus = "new" | "contacted" | "trial_scheduled" | "converted" | "lost";
+export type LeadSource = "form" | "instagram" | "meta_lead_ad" | "whatsapp" | "walk_in" | "call" | "email";
+export type LeadStatus =
+  | "new"
+  | "qualified"
+  | "trial_booked"
+  | "trial_attended"
+  | "follow_up"
+  | "converted"
+  | "lost";
 
 export const LEAD_SOURCE_LABEL: Record<LeadSource, string> = {
   form: "Web form",
@@ -839,14 +978,18 @@ export const LEAD_SOURCE_LABEL: Record<LeadSource, string> = {
   meta_lead_ad: "Meta Lead Ad",
   whatsapp: "WhatsApp",
   walk_in: "Walk-in",
+  call: "Call",
+  email: "Email",
 };
 
 export const LEAD_STATUS_LABEL: Record<LeadStatus, string> = {
-  new: "New",
-  contacted: "Contacted",
-  trial_scheduled: "Trial scheduled",
-  converted: "Converted",
-  lost: "Lost",
+  new: "New Enquiry",
+  qualified: "Qualified",
+  trial_booked: "TRIAL BOOKED",
+  trial_attended: "Trial Attended",
+  follow_up: "Follow Up",
+  converted: "Admission Confirmed",
+  lost: "LOST",
 };
 
 export type StudioLead = {
@@ -854,16 +997,83 @@ export type StudioLead = {
   org_id: string;
   branch_id: string | null;
   name: string;
-  phone: string;
+  opportunity_name: string | null;
+  phone: string | null;
+  email: string | null;
+  expected_revenue_paise: number | null;
+  priority: number;
+  society: string | null;
   source: LeadSource;
+  source_tag: string | null;
   interested_style: string | null;
   notes: string | null;
   external_lead_id: string | null;
+  ig_user_id: string | null;
+  do_not_call: boolean;
   status: LeadStatus;
+  trial_session_id: string | null;
+  trial_outcome: string | null;
+  trial_session_date: string | null;
+  trial_starts_at: string | null;
+  trial_class_name: string | null;
   converted_student_id: string | null;
+  converted_at: string | null;
   created_at: string;
   updated_at: string;
 };
+
+export type LeadStageMetric = {
+  status: LeadStatus;
+  label: string;
+  count: number;
+  expected_revenue_paise: number | null;
+};
+
+export type LeadSourceMetric = {
+  source: LeadSource;
+  count: number;
+  converted_count: number;
+  expected_revenue_paise: number | null;
+};
+
+export type LeadAnalytics = {
+  from: string;
+  to: string;
+  total_leads: number;
+  open_leads: number;
+  converted_leads: number;
+  lost_leads: number;
+  conversion_rate_percent: number;
+  total_open_pipeline_paise: number | null;
+  won_revenue_paise: number | null;
+  stages: LeadStageMetric[];
+  sources: LeadSourceMetric[];
+};
+
+export type LeadImportPreviewRow = {
+  row: number;
+  name: string;
+  phone: string | null;
+  email: string | null;
+  source: LeadSource;
+  status: LeadStatus;
+  outcome: ImportOutcome;
+  notes: string[];
+};
+
+export type LeadImportPreview = {
+  sheet_name: string | null;
+  columns: { title: string; used_as: string }[];
+  ignored_columns: string[];
+  total: number;
+  ready: number;
+  already_here: number;
+  repeated: number;
+  cannot_import: number;
+  rows: LeadImportPreviewRow[];
+};
+
+export type LeadImportResult = { added: number; skipped: number };
 
 export type ApiKey = {
   id: string;
@@ -897,3 +1107,83 @@ export type FailedWebhookDelivery = {
   last_status_code: number | null;
   created_at: string;
 };
+
+export type TelephonyProvider = "test_mode" | "twilio" | "exotel" | "ozonetel";
+
+export type TelephonySettings = {
+  provider: TelephonyProvider;
+  account_sid: string | null;
+  api_base: string | null;
+  caller_id: string | null;
+  calling_hours_start: number;
+  calling_hours_end: number;
+  has_auth_token: boolean;
+  has_webhook_secret: boolean;
+};
+
+export type CallLog = {
+  id: string;
+  direction: string;
+  channel: string;
+  provider: string;
+  provider_call_sid: string | null;
+  from_phone: string | null;
+  to_phone: string | null;
+  agent_phone: string | null;
+  staff_id: string | null;
+  lead_id: string | null;
+  student_id: string | null;
+  contact_id: string | null;
+  campaign_item_id: string | null;
+  caller_name: string | null;
+  status: string;
+  duration_secs: number | null;
+  disposition: string | null;
+  notes: string | null;
+  started_at: string;
+  ended_at: string | null;
+};
+
+export type RingingPopup = CallLog & {
+  lead_name: string | null;
+  lead_status: string | null;
+  interested_style: string | null;
+  student_name: string | null;
+};
+
+export type CampaignFilter = {
+  statuses?: LeadStatus[];
+  branch_id?: string | null;
+  source?: LeadSource | null;
+  q?: string | null;
+  limit?: number;
+};
+
+export type CampaignPreviewTarget = {
+  lead_id: string;
+  name: string;
+  phone: string;
+  status: string;
+};
+
+export type CampaignPreview = {
+  matched_count: number;
+  sample: CampaignPreviewTarget[];
+};
+
+export type CallCampaign = {
+  id: string;
+  name: string;
+  status: string;
+  total_items: number;
+  completed_items: number;
+  answered_items: number;
+  failed_items: number;
+  calls_per_minute: number;
+  agent_phone: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+};
+
+export type CampaignAction = "start" | "pause" | "resume" | "cancel";

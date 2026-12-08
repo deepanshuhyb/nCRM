@@ -183,7 +183,7 @@ export function VerifyEmailForm({
             </p>
           ) : null}
 
-          <p role="alert" className="field-error m-0 min-h-[1.2em]">
+          <p role="alert" className="field-error m-0 empty:hidden">
             {error}
           </p>
 

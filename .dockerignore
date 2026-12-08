@@ -1,0 +1,17 @@
+/target
+.git
+.env
+.env.*
+!.env.example
+deploy/.env
+deploy/.env.agent37
+node_modules
+web/node_modules
+web/.next
+web/.env*
+!web/.env.example
+.agents
+.claude
+__pycache__
+*.pyc
+.DS_Store

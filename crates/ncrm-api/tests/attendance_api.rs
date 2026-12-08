@@ -482,4 +482,57 @@ async fn future_bookings_reschedule_and_breaks_through_http(pool: PgPool) {
     )
     .await;
     assert_eq!(del_br.status, StatusCode::OK, "{:?}", del_br.json);
+
+    // Phase C: Teacher attendance summary & leaves role boundaries
+    let sum_desk = get("/attendance/teachers/summary".into(), desk.clone()).await;
+    assert_eq!(sum_desk.status, StatusCode::OK, "{:?}", sum_desk.json);
+    assert!(!sum_desk.json["instructors"].as_array().unwrap().is_empty());
+
+    let sum_teacher = get("/attendance/teachers/summary".into(), teacher.clone()).await;
+    assert_eq!(sum_teacher.status, StatusCode::OK);
+    assert_eq!(sum_teacher.json["instructors"].as_array().unwrap().len(), 1);
+
+    let bad_leave = send(
+        Method::POST,
+        "/attendance/teachers/leaves".into(),
+        Some(json!({ "staff_id": uuid::Uuid::new_v4(), "leave_date": today })),
+        teacher.clone(),
+    )
+    .await;
+    assert_eq!(bad_leave.status, StatusCode::FORBIDDEN);
+
+    let own_leave = send(
+        Method::POST,
+        "/attendance/teachers/leaves".into(),
+        Some(json!({ "leave_date": today, "reason": "Personal" })),
+        teacher.clone(),
+    )
+    .await;
+    assert_eq!(
+        own_leave.status,
+        StatusCode::CREATED,
+        "{:?}",
+        own_leave.json
+    );
+    let leave_id = own_leave.json["id"].as_str().unwrap().to_string();
+
+    let foreign_del = app
+        .call(
+            Method::DELETE,
+            &format!("/attendance/teachers/leaves/{leave_id}"),
+            None,
+            Some(&elsewhere),
+        )
+        .await;
+    assert_eq!(foreign_del.status, StatusCode::NOT_FOUND);
+
+    let ok_del = app
+        .call(
+            Method::DELETE,
+            &format!("/attendance/teachers/leaves/{leave_id}"),
+            None,
+            Some(&desk),
+        )
+        .await;
+    assert_eq!(ok_del.status, StatusCode::OK);
 }

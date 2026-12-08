@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState, useTransition, type FormEvent } from "react";
 
 import { ApiError, apiSend } from "@/lib/api-client";
-import { addDays } from "@/lib/format";
+import { addDays, formatPhone } from "@/lib/format";
 import {
   ATTENDANCE_LABEL,
   type AttendanceStatus,
@@ -14,6 +14,7 @@ import {
   type RosterMark,
   type SessionBooking,
   type SessionDetail,
+  type SessionTrial,
   type StudentListItem,
 } from "@/lib/types";
 
@@ -647,6 +648,115 @@ export function BookingsPanel({
           </button>
         </div>
       ) : null}
+
+      {error ? (
+        <p role="alert" className="field-error m-0">
+          {error}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
+/** Prospective leads scheduled for a trial class in this meeting. */
+export function TrialProspectsPanel({
+  sessionId,
+  trials,
+  canMark,
+  isFuture,
+}: {
+  sessionId: string;
+  trials: SessionTrial[];
+  canMark: boolean;
+  isFuture: boolean;
+}) {
+  const router = useRouter();
+  const [override, setOverride] = useState<{ base: SessionTrial[]; items: SessionTrial[] } | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [, startTransition] = useTransition();
+
+  const items = override?.base === trials ? override.items : trials;
+  if (items.length === 0) return null;
+
+  async function markTrial(leadId: string, outcome: "attended" | "no_show") {
+    setBusyId(leadId);
+    setError(null);
+    try {
+      const updated = await apiSend<SessionDetail>("PUT", `/sessions/${sessionId}/trials/${leadId}`, { outcome });
+      if (updated.trials) setOverride({ base: trials, items: updated.trials });
+      startTransition(() => router.refresh());
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  return (
+    <section aria-labelledby="trials-title" className="panel flex flex-col gap-3 p-4 sm:p-6">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 id="trials-title" className="h-section">
+            Trial prospects
+          </h2>
+          <p className="muted m-0 mt-0.5 text-sm">
+            {isFuture
+              ? "Prospective students scheduled for this trial session. Attendance opens on class day."
+              : "Marking a trial as attended automatically advances their lead to Trial Attended."}
+          </p>
+        </div>
+      </div>
+
+      <ul className="m-0 flex list-none flex-col gap-1.5 p-0" aria-label="Trial prospects">
+        {items.map((t) => (
+          <li key={t.lead_id} className="row flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+            <span className="min-w-0">
+              <span className="font-bold">{t.name}</span>
+              <span
+                className={`tag ml-2 ${
+                  t.trial_outcome === "attended"
+                    ? "tag-good"
+                    : t.trial_outcome === "no_show"
+                      ? "tag-attn"
+                      : "tag-quiet"
+                }`}
+              >
+                {t.trial_outcome === "attended"
+                  ? "Attended"
+                  : t.trial_outcome === "no_show"
+                    ? "No-show"
+                    : "Pending"}
+              </span>
+              {t.interested_style || t.phone ? (
+                <span className="muted ml-2 text-[13px]">
+                  {[t.interested_style, t.phone ? formatPhone(t.phone) : null].filter(Boolean).join(" · ")}
+                </span>
+              ) : null}
+            </span>
+            {canMark && !isFuture ? (
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  className={t.trial_outcome === "attended" ? "btn btn-primary min-h-[40px] text-sm" : "btn btn-quiet min-h-[40px] text-sm"}
+                  disabled={busyId === t.lead_id}
+                  onClick={() => void markTrial(t.lead_id, "attended")}
+                >
+                  Attended
+                </button>
+                <button
+                  type="button"
+                  className={t.trial_outcome === "no_show" ? "btn btn-dark min-h-[40px] text-sm" : "btn btn-quiet min-h-[40px] text-sm"}
+                  disabled={busyId === t.lead_id}
+                  onClick={() => void markTrial(t.lead_id, "no_show")}
+                >
+                  No-show
+                </button>
+              </div>
+            ) : null}
+          </li>
+        ))}
+      </ul>
 
       {error ? (
         <p role="alert" className="field-error m-0">

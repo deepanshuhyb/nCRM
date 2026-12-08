@@ -161,4 +161,36 @@ async fn reports_follow_the_role(pool: PgPool) {
         .await;
     assert_eq!(set_ms.status, StatusCode::OK, "{:?}", set_ms.json);
     assert_eq!(set_ms.json["enabled"], true);
+
+    // Phase C: branch_id filter on /reports/summary & /reports/monthly-rollup
+    branch(&pool, &beta, "SouthAlien").await;
+    let alpha_branches = app.call(Method::GET, "/branches", None, Some(&owner)).await;
+    let br_alpha = alpha_branches.json[0]["id"].as_str().unwrap().to_string();
+    let beta_branches = app
+        .call(Method::GET, "/branches", None, Some(&elsewhere))
+        .await;
+    let foreign_br_id = beta_branches.json[0]["id"].as_str().unwrap().to_string();
+
+    let ok_sum = get(
+        format!("/reports/summary?branch_id={br_alpha}"),
+        owner.clone(),
+    )
+    .await;
+    assert_eq!(ok_sum.status, StatusCode::OK, "{:?}", ok_sum.json);
+
+    let foreign_sum = get(
+        format!("/reports/summary?branch_id={foreign_br_id}"),
+        owner.clone(),
+    )
+    .await;
+    assert_eq!(foreign_sum.status, StatusCode::NOT_FOUND);
+
+    let rollup_owner = get("/reports/monthly-rollup?months=6".into(), owner.clone()).await;
+    assert_eq!(rollup_owner.status, StatusCode::OK);
+    assert_eq!(rollup_owner.json.as_array().unwrap().len(), 6);
+    assert!(rollup_owner.json[5]["collected_paise"].is_i64());
+
+    let rollup_desk = get("/reports/monthly-rollup?months=6".into(), desk.clone()).await;
+    assert_eq!(rollup_desk.status, StatusCode::OK);
+    assert!(rollup_desk.json[5]["collected_paise"].is_null());
 }

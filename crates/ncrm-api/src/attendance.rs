@@ -8,15 +8,18 @@
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::Response;
 use axum::Json;
 use ncrm_core::access::Capability;
 use ncrm_core::attendance::{
     self, Alerts, BookingOutcome, Cancel, CancelBookingOutcome, DayQuery, DropIn, Marks,
-    NewBooking, NewSession, SessionDetail, SessionEdit, SessionSummary, StudentAttendance,
-    TeacherMark,
+    NewBooking, NewSession, NewStaffLeave, SessionDetail, SessionEdit, SessionSummary,
+    StaffLeaveItem, StaffLeaveQuery, StudentAttendance, TeacherAttendanceSummary, TeacherMark,
+    TeacherSummaryQuery, TrialOutcome,
 };
 use ncrm_core::breaks::{self, NewBreak, StudentBreak};
 use ncrm_core::db::TenantTx;
+use serde::Deserialize;
 
 use crate::error::ApiError;
 use crate::extract::{parse_id, Body, Params, Staff};
@@ -248,6 +251,27 @@ pub async fn create_break(
     Ok((StatusCode::CREATED, Json(item)))
 }
 
+#[derive(Deserialize)]
+pub struct TrialMarkBody {
+    pub outcome: TrialOutcome,
+}
+
+/// `PUT /sessions/{id}/trials/{lead_id}`
+pub async fn mark_trial(
+    State(state): State<AppState>,
+    who: Staff,
+    Path((id, lead_id)): Path<(String, String)>,
+    Body(body): Body<TrialMarkBody>,
+) -> Result<Json<SessionDetail>, ApiError> {
+    who.require(Capability::MarkOwnAttendance)?;
+    let id = parse_id(&id)?;
+    let lead_id = parse_id(&lead_id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let detail = attendance::mark_trial(&mut tx, who.actor(), id, lead_id, body.outcome).await?;
+    tx.commit().await?;
+    Ok(Json(detail))
+}
+
 /// `DELETE /breaks/{id}`
 pub async fn remove_break(
     State(state): State<AppState>,
@@ -258,6 +282,100 @@ pub async fn remove_break(
     let id = parse_id(&id)?;
     let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
     breaks::remove(&mut tx, who.actor(), id).await?;
+    tx.commit().await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// `GET /attendance/teachers/summary?from=&to=&branch_id=`
+pub async fn teacher_summary(
+    State(state): State<AppState>,
+    who: Staff,
+    Params(query): Params<TeacherSummaryQuery>,
+) -> Result<Json<TeacherAttendanceSummary>, ApiError> {
+    who.require(Capability::ViewStudio)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let sum = attendance::teacher_summary(&mut tx, who.actor(), query).await?;
+    tx.commit().await?;
+    Ok(Json(sum))
+}
+
+#[derive(Deserialize)]
+pub struct TeacherExportQuery {
+    #[serde(default)]
+    pub from: Option<time::Date>,
+    #[serde(default)]
+    pub to: Option<time::Date>,
+    #[serde(default)]
+    pub branch_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// `GET /attendance/teachers/summary/export?from=&to=&branch_id=&format=csv|xlsx`
+pub async fn export_teacher_summary(
+    State(state): State<AppState>,
+    who: Staff,
+    Params(q): Params<TeacherExportQuery>,
+) -> Result<Response, ApiError> {
+    who.require(Capability::ViewStudio)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let query = TeacherSummaryQuery {
+        from: q.from,
+        to: q.to,
+        branch_id: q.branch_id,
+    };
+    if q.format.as_deref() == Some("xlsx") {
+        let bytes = attendance::export_teacher_summary_xlsx(&mut tx, who.actor(), query).await?;
+        tx.commit().await?;
+        return Ok(crate::integrations::xlsx_response(
+            "ncrm-teacher-attendance.xlsx",
+            bytes,
+        ));
+    }
+    let csv = attendance::export_teacher_summary_csv(&mut tx, who.actor(), query).await?;
+    tx.commit().await?;
+    Ok(crate::integrations::csv_response(
+        "ncrm-teacher-attendance.csv",
+        csv,
+    ))
+}
+
+/// `GET /attendance/teachers/leaves?from=&to=&staff_id=`
+pub async fn list_teacher_leaves(
+    State(state): State<AppState>,
+    who: Staff,
+    Params(query): Params<StaffLeaveQuery>,
+) -> Result<Json<Vec<StaffLeaveItem>>, ApiError> {
+    who.require(Capability::MarkOwnAttendance)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let rows = attendance::list_teacher_leaves(&mut tx, who.actor(), query).await?;
+    tx.commit().await?;
+    Ok(Json(rows))
+}
+
+/// `POST /attendance/teachers/leaves`
+pub async fn add_teacher_leave(
+    State(state): State<AppState>,
+    who: Staff,
+    Body(body): Body<NewStaffLeave>,
+) -> Result<(StatusCode, Json<StaffLeaveItem>), ApiError> {
+    who.require(Capability::MarkOwnAttendance)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let row = attendance::add_teacher_leave(&mut tx, who.actor(), body).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(row)))
+}
+
+/// `DELETE /attendance/teachers/leaves/{id}`
+pub async fn delete_teacher_leave(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    who.require(Capability::MarkOwnAttendance)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    attendance::delete_teacher_leave(&mut tx, who.actor(), id).await?;
     tx.commit().await?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }

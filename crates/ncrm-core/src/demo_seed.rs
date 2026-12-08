@@ -175,6 +175,8 @@ pub async fn ensure_dev_extras(pool: &sqlx::PgPool, org_id: Uuid, actor: Actor) 
         seeded_chat = true;
     }
 
+    messaging::seed_default_quick_replies(&mut tx).await?;
+
     tx.commit().await?;
     if seeded_chat {
         let _ = messaging::send_queued(pool, org_id, &MessageSender::Test).await?;
@@ -398,6 +400,8 @@ async fn seed_students(
             actor,
             NewStudent {
                 name: (*name).into(),
+                email: None,
+                society: None,
                 date_of_birth: None,
                 branch_id: Some(branch_id),
                 notes: (i == 0).then(|| "Showcase lead performer".into()),
@@ -687,44 +691,55 @@ async fn seed_leads(
         actor,
         NewLead {
             name: "Ananya Iyer".into(),
-            phone: "9845011223".into(),
+            phone: Some("9845011223".into()),
+            opportunity_name: Some("Contemporary Evening Batch".into()),
             source: LeadSource::Instagram,
+            source_tag: Some("IG-student".into()),
             interested_style: Some("Contemporary".into()),
             notes: Some("Wants evening batch trial this Friday".into()),
             branch_id: Some(main_branch),
-            external_lead_id: None,
+            expected_revenue_paise: Some(300_000),
+            priority: Some(4),
+            ..Default::default()
         },
     )
     .await?;
-    leads::update_status(tx, actor, trial_lead.id, LeadStatus::TrialScheduled, None).await?;
+    leads::update_status(tx, actor, trial_lead.id, LeadStatus::TrialBooked, None).await?;
 
     let contacted_lead = leads::create(
         tx,
         actor,
         NewLead {
             name: "Rohan Malhotra".into(),
-            phone: "9845011224".into(),
+            phone: Some("9845011224".into()),
+            opportunity_name: Some("Hip-hop Beginner Trial".into()),
             source: LeadSource::Form,
             interested_style: Some("Hip-hop".into()),
             notes: Some("Asked about beginner fees".into()),
             branch_id: Some(main_branch),
-            external_lead_id: None,
+            expected_revenue_paise: Some(250_000),
+            priority: Some(3),
+            ..Default::default()
         },
     )
     .await?;
-    leads::update_status(tx, actor, contacted_lead.id, LeadStatus::Contacted, None).await?;
+    leads::update_status(tx, actor, contacted_lead.id, LeadStatus::Qualified, None).await?;
 
     let _ = leads::create(
         tx,
         actor,
         NewLead {
             name: "Mehek Gupta".into(),
-            phone: "9845011225".into(),
+            phone: Some("9845011225".into()),
+            opportunity_name: Some("Kathak Weekend Enquiry".into()),
             source: LeadSource::MetaLeadAd,
             interested_style: Some("Kathak".into()),
             notes: Some("Looking for weekend morning batch".into()),
             branch_id: Some(indiranagar),
-            external_lead_id: None,
+            society: Some("Supertech Livingston".into()),
+            expected_revenue_paise: Some(300_000),
+            priority: Some(4),
+            ..Default::default()
         },
     )
     .await?;
@@ -734,12 +749,14 @@ async fn seed_leads(
         actor,
         NewLead {
             name: "Vivaan Rao".into(),
-            phone: "9845011226".into(),
+            phone: Some("9845011226".into()),
+            opportunity_name: Some("Bollywood Kids Admission".into()),
             source: LeadSource::WalkIn,
             interested_style: Some("Bollywood".into()),
             notes: Some("Visited for 8-year-old son".into()),
             branch_id: Some(main_branch),
-            external_lead_id: None,
+            priority: Some(2),
+            ..Default::default()
         },
     )
     .await?;

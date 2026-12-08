@@ -3,13 +3,14 @@ import type { Metadata } from "next";
 import { NotAllowed } from "@/components/not-allowed";
 import { Travels } from "@/components/travel";
 import { Page, PageHeader } from "@/components/ui";
-import { getMe, getSummary, getThread, listTemplates } from "@/lib/api-server";
+import { getMe, getStudio, getSummary, getThread, listQuickReplies, listTemplates } from "@/lib/api-server";
 import { formatPhone } from "@/lib/format";
 import type { ChatMessage } from "@/lib/types";
 
 import { KeepFresh } from "../keep-fresh";
-import { dayLabel, whoIs } from "../words";
-import { HandBack, ReplyForm } from "./reply-form";
+import { channelLabel, dayLabel, whoIs } from "../words";
+import { HandBack, LinkContactForm, ReplyForm } from "./reply-form";
+import { ClickToCallButton } from "@/components/click-to-call-button";
 
 export const metadata: Metadata = { title: "Conversation" };
 
@@ -37,7 +38,13 @@ export default async function ThreadPage({ params }: { params: Promise<{ id: str
   const me = await getMe();
   const studio = me.studio!;
   if (!studio.capabilities.includes("use_inbox")) return <NotAllowed what="the inbox" />;
-  const [thread, summary, templates] = await Promise.all([getThread(id), getSummary(), listTemplates()]);
+  const [thread, summary, templates, quickReplies, studioMeta] = await Promise.all([
+    getThread(id),
+    getSummary(),
+    listTemplates(),
+    listQuickReplies(),
+    getStudio().catch(() => null),
+  ]);
   const who = whoIs(thread);
 
   // Messages grouped under the day they were sent, in the studio's time.
@@ -60,10 +67,17 @@ export default async function ThreadPage({ params }: { params: Promise<{ id: str
         }
         lead={
           thread.contact_name
-            ? `${thread.students ? `${thread.students} · ` : ""}${formatPhone(thread.phone)}`
-            : `Not in your records${thread.profile_name ? `. On WhatsApp they go by "${thread.profile_name}"` : ""}.`
+            ? `${thread.students ? `${thread.students} · ` : ""}${thread.phone ? formatPhone(thread.phone) : thread.external_handle ? `@${thread.external_handle}` : ""}`
+            : thread.channel === "instagram"
+              ? `Instagram DM${thread.external_handle ? ` (@${thread.external_handle})` : ""}${thread.phone ? ` · ${formatPhone(thread.phone)}` : " · no phone linked yet"}`
+              : `Not in your records${thread.profile_name ? `. On WhatsApp they go by "${thread.profile_name}"` : ""}.`
         }
-      />
+      >
+        <span className="tag tag-quiet">{channelLabel(thread.channel)}</span>
+        {thread.phone ? <ClickToCallButton toPhone={thread.phone} label="Call" /> : null}
+      </PageHeader>
+
+      {thread.channel === "instagram" && !thread.phone ? <LinkContactForm id={thread.id} /> : null}
 
       {thread.needs_staff || thread.bot_paused ? (
         <div className={`panel flex flex-wrap items-center justify-between gap-3 p-4 ${thread.needs_staff ? "panel-attn" : ""}`}>
@@ -119,7 +133,18 @@ export default async function ThreadPage({ params }: { params: Promise<{ id: str
         ))}
       </section>
 
-      <ReplyForm id={thread.id} canReply={thread.can_reply} who={who} templates={templates} />
+      <ReplyForm
+        id={thread.id}
+        channel={thread.channel}
+        canReply={thread.can_reply}
+        who={who}
+        recipientName={thread.contact_name ?? thread.profile_name}
+        studioName={studio.org_name}
+        studioSlug={studioMeta?.slug}
+        canManage={studio.capabilities.includes("manage_messaging")}
+        templates={templates}
+        quickReplies={quickReplies}
+      />
     </Page>
   );
 }

@@ -6,7 +6,14 @@ import { Page, PageHeader } from "@/components/ui";
 import { getMe, getSession, getSummary, listRooms, listStaff } from "@/lib/api-server";
 import { formatDay } from "@/lib/format";
 
-import { BookingsPanel, CancelClass, MarkSheet, RescheduleSession, TeacherCheckIn } from "./mark-sheet";
+import {
+  BookingsPanel,
+  CancelClass,
+  MarkSheet,
+  RescheduleSession,
+  TeacherCheckIn,
+  TrialProspectsPanel,
+} from "./mark-sheet";
 
 export const metadata: Metadata = { title: "Attendance" };
 
@@ -69,6 +76,15 @@ export default async function SessionPage({ params }: PageProps<"/attendance/[id
           capacity={session.capacity}
           dropInCapacity={session.drop_in_capacity}
           canFindStudents={can.has("manage_students")}
+        />
+      ) : null}
+
+      {!cancelled && session.trials && session.trials.length > 0 ? (
+        <TrialProspectsPanel
+          sessionId={session.id}
+          trials={session.trials}
+          canMark={session.can_mark}
+          isFuture={isFuture}
         />
       ) : null}
 

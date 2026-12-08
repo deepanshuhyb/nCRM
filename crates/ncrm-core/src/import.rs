@@ -64,12 +64,12 @@ pub enum Value {
 }
 
 impl Value {
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         matches!(self, Value::Empty)
     }
 
     /// The cell as a person would read it, for messages.
-    fn shown(&self) -> String {
+    pub(crate) fn shown(&self) -> String {
         match self {
             Value::Empty => String::new(),
             Value::Text(t) => t.clone(),
@@ -97,9 +97,8 @@ const UNREADABLE: &str =
 const TOO_MANY_ROWS: &str =
     "That sheet has more than 2,000 students. Split it into smaller files and import them one by one.";
 
-/// Read an uploaded file into rows. Works out the kind of file from its
-/// first bytes, not from its name or the type the browser claimed.
-pub fn read_sheet(bytes: &[u8]) -> Result<Sheet> {
+/// Read an uploaded `.xlsx` or `.csv` file into raw rows without assuming column headers.
+pub(crate) fn read_raw_sheet(bytes: &[u8]) -> Result<Sheet> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(refuse(
             "That file is larger than 2 MB. Split it into smaller files.",
@@ -109,14 +108,49 @@ pub fn read_sheet(bytes: &[u8]) -> Result<Sheet> {
         return Err(refuse("That file is empty."));
     }
     if bytes.starts_with(b"PK\x03\x04") {
-        return read_xlsx(bytes);
+        check_zip(bytes)?;
+        let mut book: Xlsx<_> = Xlsx::new(Cursor::new(bytes)).map_err(|e| match e {
+            XlsxError::Password => {
+                refuse("That file has a password. Save a copy without one and upload that.")
+            }
+            _ => refuse(UNREADABLE),
+        })?;
+        let names: Vec<String> = book.sheet_names().into_iter().take(MAX_SHEETS).collect();
+        for name in names {
+            let rows = read_xlsx_rows(&mut book, &name)?;
+            if !rows.is_empty() {
+                return Ok(Sheet {
+                    name: Some(name),
+                    rows,
+                });
+            }
+        }
+        return Err(refuse(UNREADABLE));
     }
     if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
         return Err(refuse(
             "This is an old .xls file, or one with a password. Open it in Excel, save it as .xlsx without a password, and upload that.",
         ));
     }
-    read_csv(bytes)
+    read_csv_raw(bytes)
+}
+
+/// Read an uploaded file into rows. Works out the kind of file from its
+/// first bytes, not from its name or the type the browser claimed.
+pub fn read_sheet(bytes: &[u8]) -> Result<Sheet> {
+    let sheet = read_raw_sheet(bytes)?;
+    if sheet.name.is_some() {
+        // Multi-sheet workbooks might put the student header on a later sheet.
+        if find_header(&sheet.rows).is_some() {
+            let header = find_header(&sheet.rows).unwrap();
+            check_row_count(&sheet.rows, &header)?;
+            return Ok(sheet);
+        }
+        return read_xlsx(bytes);
+    }
+    let header = find_header(&sheet.rows).ok_or_else(|| refuse(NO_NAME_COLUMN))?;
+    check_row_count(&sheet.rows, &header)?;
+    Ok(sheet)
 }
 
 /// Unpack every entry, counting real bytes, and refuse past the cap.
@@ -219,7 +253,7 @@ fn excel_date(dt: &ExcelDateTime) -> Option<Date> {
     Date::from_calendar_date(i32::from(y), Month::try_from(m).ok()?, d).ok()
 }
 
-fn read_csv(bytes: &[u8]) -> Result<Sheet> {
+fn read_csv_raw(bytes: &[u8]) -> Result<Sheet> {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let content = std::str::from_utf8(bytes).map_err(|_| {
         refuse("Save the file as \"CSV UTF-8\" in Excel, or upload the .xlsx file itself.")
@@ -245,7 +279,7 @@ fn read_csv(bytes: &[u8]) -> Result<Sheet> {
         .flexible(true)
         .delimiter(delimiter)
         .from_reader(content.as_bytes());
-    let last_row = HEADER_SEARCH_ROWS + MAX_ROWS + 1;
+    let last_row = HEADER_SEARCH_ROWS + 5000 + 1;
     let mut rows = Vec::new();
     for (i, record) in reader.records().enumerate() {
         let record = record.map_err(|_| {
@@ -263,8 +297,6 @@ fn read_csv(bytes: &[u8]) -> Result<Sheet> {
         }
         rows.push(((i + 1) as u32, cells));
     }
-    let header = find_header(&rows).ok_or_else(|| refuse(NO_NAME_COLUMN))?;
-    check_row_count(&rows, &header)?;
     Ok(Sheet { name: None, rows })
 }
 
@@ -282,6 +314,10 @@ const NO_NAME_COLUMN: &str = "We couldn't find a column called Name. Put column 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Field {
     Name,
+    Email,
+    Society,
+    OpeningBalance,
+    PackCredits,
     DateOfBirth,
     Branch,
     Class,
@@ -301,6 +337,10 @@ impl Field {
     fn label(self) -> &'static str {
         match self {
             Field::Name => "Name",
+            Field::Email => "Email",
+            Field::Society => "Society",
+            Field::OpeningBalance => "Opening balance",
+            Field::PackCredits => "Pack credits",
             Field::DateOfBirth => "Date of birth",
             Field::Branch => "Branch",
             Field::Class => "Class",
@@ -332,6 +372,42 @@ const TITLES: &[(Field, &[&str])] = &[
             "child name",
             "childs name",
             "student full name",
+        ],
+    ),
+    (
+        Field::Email,
+        &["email", "e mail", "email address", "student email"],
+    ),
+    (
+        Field::Society,
+        &[
+            "society",
+            "residential society",
+            "apartment",
+            "locality",
+            "complex",
+        ],
+    ),
+    (
+        Field::OpeningBalance,
+        &[
+            "opening balance",
+            "balance",
+            "pending balance",
+            "pending fees",
+            "dues",
+            "opening due",
+            "opening dues",
+        ],
+    ),
+    (
+        Field::PackCredits,
+        &[
+            "pack credits",
+            "credits",
+            "remaining credits",
+            "classes left",
+            "opening credits",
         ],
     ),
     (
@@ -462,7 +538,7 @@ const TITLES: &[(Field, &[&str])] = &[
 ];
 
 /// "Mother's Phone No." → "mothers phone no".
-fn normalize_title(s: &str) -> String {
+pub(crate) fn normalize_title(s: &str) -> String {
     let cleaned: String = s
         .chars()
         .filter(|c| *c != '\'' && *c != '’')
@@ -613,7 +689,7 @@ fn parse_date_text(raw: &str, today: Date) -> Option<Date> {
     make(y, nb, na).or_else(|| make(y, na, nb))
 }
 
-fn parse_phone(value: &Value) -> Option<std::result::Result<String, String>> {
+pub(crate) fn parse_phone(value: &Value) -> Option<std::result::Result<String, String>> {
     let raw = match value {
         Value::Empty => return None,
         Value::Number(n) if n.fract() == 0.0 && *n > 0.0 && *n < 1e16 => format!("{n:.0}"),
@@ -712,6 +788,10 @@ pub struct PreviewRow {
     pub outcome: Outcome,
     /// Anything worth knowing: what was left out or changed, and why.
     pub notes: Vec<String>,
+    pub email: Option<String>,
+    pub society: Option<String>,
+    pub opening_balance_paise: Option<i64>,
+    pub pack_credits: Option<i32>,
     pub branch_name: Option<String>,
     pub class_name: Option<String>,
     pub plan_name: Option<String>,
@@ -798,6 +878,20 @@ pub async fn commit(
         .count() as i64;
     crate::billing::enforce_student_quota(tx, incoming).await?;
 
+    let incoming_credits = planned
+        .iter()
+        .any(|p| p.preview.outcome == Outcome::Ready && p.preview.pack_credits.is_some());
+    if incoming_credits {
+        actor.require(Capability::ManageClasses)?;
+    }
+    let incoming_charges = planned
+        .iter()
+        .any(|p| p.preview.outcome == Outcome::Ready && p.preview.opening_balance_paise.is_some());
+    if incoming_charges {
+        actor.require(Capability::ManageFees)?;
+    }
+
+    let today = tx.studio_today().await?;
     let mut added = 0;
     let mut enrolled = 0;
     for p in planned
@@ -821,6 +915,8 @@ pub async fn commit(
             actor,
             NewStudent {
                 name: row.name,
+                email: row.email,
+                society: row.society,
                 date_of_birth: row.date_of_birth,
                 branch_id: p.branch_id,
                 notes: p.notes_field,
@@ -843,6 +939,32 @@ pub async fn commit(
             )
             .await?;
             enrolled += 1;
+        }
+        if let Some(bal) = row.opening_balance_paise {
+            crate::fees::add_charge(
+                tx,
+                actor,
+                student_id,
+                crate::fees::NewCharge {
+                    description: "Opening balance".into(),
+                    amount_paise: bal,
+                    due_on: Some(today),
+                },
+            )
+            .await?;
+        }
+        if let Some(classes) = row.pack_credits {
+            crate::credits::give(
+                tx,
+                actor,
+                student_id,
+                crate::credits::GiveCredits {
+                    classes,
+                    expires_on: None,
+                    note: "Imported opening credits".into(),
+                },
+            )
+            .await?;
         }
         added += 1;
     }
@@ -1024,6 +1146,71 @@ async fn plan(
             notes_field = notes_field.map(|n| n.chars().take(2000).collect());
             notes.push("The notes were cut to 2,000 characters.".into());
         }
+
+        // Email, society, opening balance & pack credits.
+        let email = {
+            let raw = get(Field::Email).shown();
+            if raw.trim().is_empty() {
+                None
+            } else {
+                match crate::validate::optional_email(Some(raw.clone())) {
+                    Ok(valid) => valid,
+                    Err(_) => {
+                        notes.push(format!(
+                            "\"{}\" isn't a valid email address, so it was left out.",
+                            raw.trim()
+                        ));
+                        None
+                    }
+                }
+            }
+        };
+        let society = {
+            let raw = get(Field::Society).shown();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.chars().take(120).collect())
+            }
+        };
+        let opening_balance_paise = {
+            let cell = get(Field::OpeningBalance);
+            match &cell {
+                Value::Empty => None,
+                Value::Number(n) if *n > 0.0 && *n <= 10_000_000.0 => {
+                    Some((*n * 100.0).round() as i64)
+                }
+                Value::Number(_) => None,
+                Value::Text(s) => {
+                    let clean: String = s
+                        .chars()
+                        .filter(|c| c.is_ascii_digit() || *c == '.')
+                        .collect();
+                    clean
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| *n > 0.0 && *n <= 10_000_000.0)
+                        .map(|n| (n * 100.0).round() as i64)
+                }
+                _ => None,
+            }
+        };
+        let pack_credits = {
+            let cell = get(Field::PackCredits);
+            match &cell {
+                Value::Empty => None,
+                Value::Number(n) if *n >= 1.0 && *n <= f64::from(crate::credits::MAX_GIFT) => {
+                    Some(n.round() as i32)
+                }
+                Value::Text(s) => s
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|c| (1..=crate::credits::MAX_GIFT).contains(c)),
+                _ => None,
+            }
+        };
 
         // Contacts: the main phone, then mother's and father's.
         let first_name = name.split(' ').next().unwrap_or("").to_string();
@@ -1261,6 +1448,10 @@ async fn plan(
                 name,
                 outcome,
                 notes,
+                email,
+                society,
+                opening_balance_paise,
+                pack_credits,
                 branch_name: branch.as_ref().map(|(_, n)| n.clone()),
                 class_name,
                 plan_name,

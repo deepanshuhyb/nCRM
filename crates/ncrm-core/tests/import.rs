@@ -146,6 +146,8 @@ async fn add_diya(pool: &PgPool, org: &Organization, desk: &Staff) {
         actor(desk),
         NewStudent {
             name: "Diya Nair".into(),
+            email: None,
+            society: None,
             date_of_birth: None,
             branch_id: None,
             notes: None,

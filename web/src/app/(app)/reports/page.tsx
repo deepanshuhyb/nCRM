@@ -1,8 +1,17 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 
 import { Bars } from "@/components/graphs";
 import { Page, PageHeader } from "@/components/ui";
-import { getMe, getMorningSummary, getRangeReport, getSummary } from "@/lib/api-server";
+import {
+  getMe,
+  getMorningSummary,
+  getRangeReport,
+  getReportMonthlyRollup,
+  getSummary,
+  listBranches,
+} from "@/lib/api-server";
+import { monthLabel } from "@/lib/fees-overview";
 import { formatDayShort, formatPercent, formatRupees } from "@/lib/format";
 
 import { MorningSummaryCard, ReportsRangeControls } from "./reports-controls";
@@ -15,13 +24,18 @@ export default async function ReportsPage({ searchParams }: PageProps<"/reports"
   const sp = await searchParams;
   const from = typeof sp.from === "string" && /^\d{4}-\d{2}-\d{2}$/.test(sp.from) ? sp.from : undefined;
   const to = typeof sp.to === "string" && /^\d{4}-\d{2}-\d{2}$/.test(sp.to) ? sp.to : undefined;
+  const branchParam = typeof sp.branch === "string" ? sp.branch : undefined;
 
   const canFinancials = can.has("view_financials");
   const canFees = can.has("manage_fees");
 
-  const [summary, report, morning] = await Promise.all([
+  const branches = await listBranches();
+  const branch = branches.find((b) => b.id === branchParam);
+
+  const [summary, report, rollups, morning] = await Promise.all([
     getSummary(),
-    getRangeReport({ from, to }),
+    getRangeReport({ from, to, branchId: branch?.id }),
+    getReportMonthlyRollup({ months: 6, branchId: branch?.id }),
     canFinancials ? getMorningSummary() : null,
   ]);
 
@@ -35,13 +49,26 @@ export default async function ReportsPage({ searchParams }: PageProps<"/reports"
     <Page>
       <PageHeader
         title="Reports"
-        lead={`${formatDayShort(report.from)} to ${formatDayShort(report.to)} · ${report.days.length} days`}
-      />
+        lead={`${formatDayShort(report.from)} to ${formatDayShort(report.to)} · ${report.days.length} days${branch ? ` · ${branch.name}` : ""}`}
+      >
+        <div className="flex flex-wrap gap-2">
+          <Link href="/attendance/teachers" className="btn btn-quiet min-h-[40px] text-sm">
+            Teacher attendance
+          </Link>
+          {can.has("manage_students") ? (
+            <Link href="/leads?view=analytics" className="btn btn-quiet min-h-[40px] text-sm">
+              Lead pipeline analytics
+            </Link>
+          ) : null}
+        </div>
+      </PageHeader>
 
       <ReportsRangeControls
         from={report.from}
         to={report.to}
         today={summary.today}
+        branches={branches}
+        branchId={branch?.id}
         canFees={canFees}
         canFinancials={canFinancials}
       />
@@ -131,6 +158,65 @@ export default async function ReportsPage({ searchParams }: PageProps<"/reports"
       ) : null}
 
       {morning ? <MorningSummaryCard initial={morning} /> : null}
+
+      <section aria-labelledby="rep-rollup-title" className="panel flex flex-col gap-3 p-5 sm:p-6">
+        <div>
+          <h2 id="rep-rollup-title" className="h-section m-0">
+            6-month comparative roll-up
+          </h2>
+          <p className="muted m-0 mt-1 text-sm">
+            Month-by-month studio performance across attendance, admissions, leads, and fees{branch ? ` for ${branch.name}` : ""}.
+          </p>
+        </div>
+        <ul className="m-0 flex list-none flex-col gap-2 p-0">
+          {rollups.map((m) => (
+            <li key={m.month} className="row flex flex-col gap-2.5 p-3.5 sm:p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold">{monthLabel(m.month)}</span>
+                <div className="flex flex-wrap gap-1.5">
+                  <span className="tag tag-quiet">{m.attendance_rate_percent}% attendance</span>
+                  <span className="tag tag-good">+{m.joined} joined</span>
+                  {m.left > 0 ? <span className="tag tag-attn">{m.left} left</span> : null}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-sm sm:grid-cols-5">
+                <div>
+                  <span className="muted block text-xs">Marks (came / away)</span>
+                  <span className="font-semibold tabular-nums">
+                    {m.came} / {m.away}
+                  </span>
+                </div>
+                <div>
+                  <span className="muted block text-xs">Leads (new / won)</span>
+                  <span className="font-semibold tabular-nums">
+                    {m.new_leads} / {m.converted_leads}
+                  </span>
+                </div>
+                {m.billed_paise !== null ? (
+                  <div>
+                    <span className="muted block text-xs">Fees billed</span>
+                    <span className="font-semibold tabular-nums">{formatRupees(m.billed_paise)}</span>
+                  </div>
+                ) : null}
+                {m.collected_paise !== null ? (
+                  <div>
+                    <span className="muted block text-xs">Collected</span>
+                    <span className="font-semibold tabular-nums">{formatRupees(m.collected_paise)}</span>
+                  </div>
+                ) : null}
+                {m.pending_paise !== null ? (
+                  <div>
+                    <span className="muted block text-xs">Still pending</span>
+                    <span className={`font-bold tabular-nums ${m.pending_paise > 0 ? "attn-text" : ""}`}>
+                      {formatRupees(m.pending_paise)}
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+            </li>
+          ))}
+        </ul>
+      </section>
     </Page>
   );
 }

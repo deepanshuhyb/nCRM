@@ -144,6 +144,52 @@ pub struct SessionBooking {
     pub booked_at: OffsetDateTime,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrialOutcome {
+    Pending,
+    Attended,
+    NoShow,
+}
+
+impl TrialOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TrialOutcome::Pending => "pending",
+            TrialOutcome::Attended => "attended",
+            TrialOutcome::NoShow => "no_show",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct SessionTrial {
+    pub lead_id: Uuid,
+    pub name: String,
+    pub phone: Option<String>,
+    pub interested_style: Option<String>,
+    pub status: String,
+    pub trial_outcome: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct TrialSessionOption {
+    pub id: Uuid,
+    pub batch_id: Uuid,
+    pub batch_name: String,
+    pub branch_id: Uuid,
+    pub branch_name: String,
+    pub style: Option<String>,
+    pub on_date: Date,
+    #[serde(with = "hhmm")]
+    pub starts_at: Time,
+    #[serde(with = "hhmm")]
+    pub ends_at: Time,
+    pub instructor_name: Option<String>,
+    pub capacity: Option<i32>,
+    pub spots_taken: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionDetail {
     #[serde(flatten)]
@@ -156,6 +202,8 @@ pub struct SessionDetail {
     pub roster: Option<Vec<RosterMark>>,
     /// Upcoming / active drop-in bookings & waitlist. `None` when hidden.
     pub bookings: Option<Vec<SessionBooking>>,
+    /// Prospective students booked into this session as a trial lead. `None` when hidden.
+    pub trials: Option<Vec<SessionTrial>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -326,7 +374,10 @@ pub(crate) async fn forget_untouched(tx: &mut TenantTx, batch_id: Uuid) -> Resul
             AND NOT EXISTS (SELECT 1 FROM attendance a
                              WHERE a.org_id = s.org_id AND a.session_id = s.id)
             AND NOT EXISTS (SELECT 1 FROM session_bookings sb
-                             WHERE sb.org_id = s.org_id AND sb.session_id = s.id)",
+                             WHERE sb.org_id = s.org_id AND sb.session_id = s.id)
+            AND NOT EXISTS (SELECT 1 FROM studio_leads sl
+                             WHERE sl.org_id = s.org_id AND sl.trial_session_id = s.id
+                               AND sl.status = 'trial_booked')",
     )
     .bind(batch_id)
     .bind(today)
@@ -485,6 +536,11 @@ pub async fn get(tx: &mut TenantTx, actor: Actor, id: Uuid) -> Result<SessionDet
     } else {
         None
     };
+    let trials = if may_see {
+        Some(session_trials(tx, id).await?)
+    } else {
+        None
+    };
     let today = tx.studio_today().await?;
     let has_marks = summary.teacher_present.is_some()
         || sqlx::query_scalar::<_, bool>(
@@ -504,6 +560,7 @@ pub async fn get(tx: &mut TenantTx, actor: Actor, id: Uuid) -> Result<SessionDet
         has_marks,
         roster,
         bookings,
+        trials,
     })
 }
 
@@ -598,6 +655,163 @@ async fn bookings(
     )
     .bind(session_id)
     .bind(on_date)
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
+async fn session_trials(tx: &mut TenantTx, session_id: Uuid) -> Result<Vec<SessionTrial>> {
+    let rows = sqlx::query_as::<_, SessionTrial>(
+        "SELECT id AS lead_id, name, phone, interested_style, status,
+                coalesce(trial_outcome, 'pending') AS trial_outcome
+           FROM studio_leads
+          WHERE trial_session_id = $1
+          ORDER BY lower(name), id",
+    )
+    .bind(session_id)
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
+pub(crate) async fn session_summary_for_trial(
+    tx: &mut TenantTx,
+    session_id: Uuid,
+) -> Result<(SessionSummary, bool)> {
+    let row: Option<(Uuid, bool)> = sqlx::query_as(
+        "SELECT s.batch_id, b.active
+           FROM sessions s
+           JOIN batches b ON b.org_id = s.org_id AND b.id = s.batch_id
+          WHERE s.id = $1",
+    )
+    .bind(session_id)
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some((batch_id, batch_active)) = row else {
+        return Err(Error::NotFound);
+    };
+    // Lock batches -> sessions in global lock order before studio_leads.
+    let _: Uuid = sqlx::query_scalar("SELECT id FROM batches WHERE id = $1 FOR UPDATE")
+        .bind(batch_id)
+        .fetch_one(tx.conn())
+        .await?;
+    let _: Uuid = sqlx::query_scalar("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(session_id)
+        .fetch_one(tx.conn())
+        .await?;
+    let s = summary(tx, session_id).await?;
+    Ok((s, batch_active))
+}
+
+/// Mark a trial prospect linked to `session_id` as Attended / No-show / Pending.
+/// Marking `Attended` automatically advances a `trial_booked` lead to `trial_attended`.
+pub async fn mark_trial(
+    tx: &mut TenantTx,
+    actor: Actor,
+    session_id: Uuid,
+    lead_id: Uuid,
+    outcome: TrialOutcome,
+) -> Result<SessionDetail> {
+    let _ = markable(tx, actor, session_id).await?;
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM studio_leads
+          WHERE id = $1 AND trial_session_id = $2
+          FOR UPDATE",
+    )
+    .bind(lead_id)
+    .bind(session_id)
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(current_status) = existing else {
+        return Err(Error::NotFound);
+    };
+
+    let next_status = if outcome == TrialOutcome::Attended && current_status == "trial_booked" {
+        "trial_attended"
+    } else {
+        current_status.as_str()
+    };
+
+    sqlx::query(
+        "UPDATE studio_leads
+            SET trial_outcome = $2,
+                status = $3,
+                updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(lead_id)
+    .bind(outcome.as_str())
+    .bind(next_status)
+    .execute(tx.conn())
+    .await?;
+
+    audit::record(
+        tx,
+        NewAuditEntry {
+            actor_staff_id: Some(actor.staff_id),
+            action: "lead.trial_marked".into(),
+            entity: "studio_lead".into(),
+            entity_id: Some(lead_id),
+            detail: json!({
+                "session_id": session_id,
+                "outcome": outcome.as_str(),
+                "status": next_status,
+            }),
+        },
+    )
+    .await?;
+
+    get(tx, actor, session_id).await
+}
+
+/// Upcoming non-cancelled classes over the next 14 days for booking lead trials.
+pub async fn upcoming_trial_sessions(
+    tx: &mut TenantTx,
+    actor: Actor,
+    branch_id: Option<Uuid>,
+) -> Result<Vec<TrialSessionOption>> {
+    actor.require(Capability::ManageStudents)?;
+    let today = tx.studio_today().await?;
+    let end = today + Duration::days(BOOKING_DAYS_AHEAD);
+    ensure(tx, today, end).await?;
+    let rows = sqlx::query_as::<_, TrialSessionOption>(
+        "SELECT s.id, s.batch_id, b.name AS batch_name, b.branch_id, br.name AS branch_name,
+                b.style, s.on_date, s.starts_at, s.ends_at, st.name AS instructor_name,
+                CASE
+                  WHEN b.capacity IS NOT NULL AND r.capacity IS NOT NULL THEN least(b.capacity, r.capacity)
+                  ELSE coalesce(b.capacity, r.capacity)
+                END AS capacity,
+                (
+                  (SELECT count(DISTINCT e.student_id)
+                     FROM enrollments e
+                     JOIN students su ON su.org_id = e.org_id AND su.id = e.student_id
+                    WHERE e.org_id = s.org_id AND e.batch_id = s.batch_id
+                      AND e.starts_on <= s.on_date AND (e.ended_on IS NULL OR s.on_date < e.ended_on)
+                      AND su.status <> 'paused')
+                  +
+                  (SELECT count(*)
+                     FROM session_bookings sb
+                    WHERE sb.org_id = s.org_id AND sb.session_id = s.id AND sb.status = 'booked')
+                  +
+                  (SELECT count(*)
+                     FROM studio_leads sl
+                    WHERE sl.org_id = s.org_id AND sl.trial_session_id = s.id AND sl.status = 'trial_booked')
+                ) AS spots_taken
+           FROM sessions s
+           JOIN batches b ON b.org_id = s.org_id AND b.id = s.batch_id
+           JOIN branches br ON br.org_id = b.org_id AND br.id = b.branch_id
+           LEFT JOIN rooms r ON r.org_id = s.org_id AND r.id = s.room_id
+           LEFT JOIN staff st ON st.org_id = s.org_id AND st.id = s.instructor_id
+          WHERE s.on_date BETWEEN $1 AND $2
+            AND b.active
+            AND s.status = 'scheduled'
+            AND ($3::uuid IS NULL OR b.branch_id = $3)
+          ORDER BY s.on_date, s.starts_at, lower(b.name)
+          LIMIT 100",
+    )
+    .bind(today)
+    .bind(end)
+    .bind(branch_id)
     .fetch_all(tx.conn())
     .await?;
     Ok(rows)
@@ -1498,7 +1712,7 @@ async fn count_expected_members(tx: &mut TenantTx, batch_id: Uuid, on_date: Date
     Ok(n)
 }
 
-async fn occupancy(
+pub(crate) async fn occupancy(
     tx: &mut TenantTx,
     session_id: Uuid,
     batch_id: Uuid,
@@ -2182,4 +2396,369 @@ pub async fn for_student(tx: &mut TenantTx, student_id: Uuid) -> Result<StudentA
         missed,
         recent,
     })
+}
+
+// ------------------------------------------------ teacher attendance & leaves
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TeacherSummaryQuery {
+    #[serde(default)]
+    pub from: Option<Date>,
+    #[serde(default)]
+    pub to: Option<Date>,
+    #[serde(default)]
+    pub branch_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct TeacherSummaryRow {
+    pub staff_id: Uuid,
+    pub staff_name: String,
+    pub role: String,
+    pub branch_id: Option<Uuid>,
+    pub branch_name: Option<String>,
+    pub scheduled_sessions: i64,
+    pub taught_count: i64,
+    pub absent_count: i64,
+    pub unmarked_count: i64,
+    pub substituted_in_count: i64,
+    pub distinct_days_taught: i64,
+    pub leave_days: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TeacherAttendanceSummary {
+    pub from: Date,
+    pub to: Date,
+    pub instructors: Vec<TeacherSummaryRow>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StaffLeaveQuery {
+    #[serde(default)]
+    pub from: Option<Date>,
+    #[serde(default)]
+    pub to: Option<Date>,
+    #[serde(default)]
+    pub staff_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct StaffLeaveItem {
+    pub id: Uuid,
+    pub staff_id: Uuid,
+    pub staff_name: String,
+    pub leave_date: Date,
+    pub reason: Option<String>,
+    pub status: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewStaffLeave {
+    #[serde(default)]
+    pub staff_id: Option<Uuid>,
+    pub leave_date: Date,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+fn resolve_teacher_range(
+    today: Date,
+    from: Option<Date>,
+    to: Option<Date>,
+) -> Result<(Date, Date)> {
+    let default_from = Date::from_calendar_date(today.year(), today.month(), 1)
+        .map_err(|_| Error::Invalid("Could not determine start of month.".into()))?;
+    let to_d = to.unwrap_or(today);
+    let from_d = from.unwrap_or(default_from);
+    if to_d < from_d {
+        return Err(Error::Invalid(
+            "End date must be on or after the start date.".into(),
+        ));
+    }
+    if (to_d - from_d).whole_days() > 366 {
+        return Err(Error::Invalid(
+            "Choose a teacher attendance range of up to 366 days.".into(),
+        ));
+    }
+    Ok((from_d, to_d))
+}
+
+async fn check_branch_or_not_found(tx: &mut TenantTx, branch_id: Option<Uuid>) -> Result<()> {
+    if let Some(bid) = branch_id {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM branches WHERE id = $1)")
+                .bind(bid)
+                .fetch_one(tx.conn())
+                .await?;
+        if !exists {
+            return Err(Error::NotFound);
+        }
+    }
+    Ok(())
+}
+
+/// Instructor attendance summary: sessions scheduled, taught, absent, unmarked,
+/// substitute classes covered, distinct days taught, and recorded leave days.
+/// Instructors see strictly their own row.
+pub async fn teacher_summary(
+    tx: &mut TenantTx,
+    actor: Actor,
+    query: TeacherSummaryQuery,
+) -> Result<TeacherAttendanceSummary> {
+    actor.require(Capability::ViewStudio)?;
+    check_branch_or_not_found(tx, query.branch_id).await?;
+    let today = tx.studio_today().await?;
+    let (from, to) = resolve_teacher_range(today, query.from, query.to)?;
+    if from <= today {
+        ensure(tx, from, to.min(today)).await?;
+    }
+
+    let self_only = (!actor.role.can(Capability::MarkAnyAttendance)).then_some(actor.staff_id);
+    let instructors = sqlx::query_as::<_, TeacherSummaryRow>(
+        "SELECT st.id AS staff_id,
+                st.name AS staff_name,
+                st.role::text AS role,
+                st.branch_id,
+                br.name AS branch_name,
+                coalesce(agg.scheduled_sessions, 0)::bigint AS scheduled_sessions,
+                coalesce(agg.taught_count, 0)::bigint AS taught_count,
+                coalesce(agg.absent_count, 0)::bigint AS absent_count,
+                coalesce(agg.unmarked_count, 0)::bigint AS unmarked_count,
+                coalesce(agg.substituted_in_count, 0)::bigint AS substituted_in_count,
+                coalesce(agg.distinct_days_taught, 0)::bigint AS distinct_days_taught,
+                coalesce((
+                    SELECT count(DISTINCT sl.leave_date)
+                      FROM staff_leaves sl
+                     WHERE sl.org_id = st.org_id
+                       AND sl.staff_id = st.id
+                       AND sl.leave_date BETWEEN $1 AND $2
+                ), 0)::bigint AS leave_days
+           FROM staff st
+           LEFT JOIN branches br ON br.org_id = st.org_id AND br.id = st.branch_id
+           LEFT JOIN LATERAL (
+             SELECT count(*) FILTER (WHERE s.instructor_id = st.id OR b.instructor_id = st.id) AS scheduled_sessions,
+                    count(*) FILTER (WHERE s.instructor_id = st.id AND s.teacher_present IS TRUE) AS taught_count,
+                    count(*) FILTER (WHERE s.instructor_id = st.id AND s.teacher_present IS FALSE) AS absent_count,
+                    count(*) FILTER (WHERE s.instructor_id = st.id AND s.teacher_present IS NULL AND s.on_date <= $4) AS unmarked_count,
+                    count(*) FILTER (WHERE s.instructor_id = st.id AND b.instructor_id IS DISTINCT FROM st.id AND s.teacher_present IS TRUE) AS substituted_in_count,
+                    count(DISTINCT s.on_date) FILTER (WHERE s.instructor_id = st.id AND s.teacher_present IS TRUE) AS distinct_days_taught
+               FROM sessions s
+               JOIN batches b ON b.org_id = s.org_id AND b.id = s.batch_id
+              WHERE s.org_id = st.org_id
+                AND s.on_date BETWEEN $1 AND $2
+                AND s.status = 'scheduled'
+                AND ($3::uuid IS NULL OR b.branch_id = $3)
+                AND (s.instructor_id = st.id OR b.instructor_id = st.id)
+           ) agg ON true
+          WHERE st.active
+            AND ($5::uuid IS NULL OR st.id = $5)
+            AND ($3::uuid IS NULL OR st.branch_id IS NULL OR st.branch_id = $3 OR coalesce(agg.scheduled_sessions, 0) > 0)
+            AND (
+              $5::uuid IS NOT NULL
+              OR st.role = 'instructor'
+              OR coalesce(agg.scheduled_sessions, 0) > 0
+            )
+          ORDER BY lower(st.name), st.id",
+    )
+    .bind(from)
+    .bind(to)
+    .bind(query.branch_id)
+    .bind(today)
+    .bind(self_only)
+    .fetch_all(tx.conn())
+    .await?;
+
+    Ok(TeacherAttendanceSummary {
+        from,
+        to,
+        instructors,
+    })
+}
+
+fn teacher_export_table(summary: &TeacherAttendanceSummary) -> crate::reports::ExportTable {
+    let rows = summary
+        .instructors
+        .iter()
+        .map(|r| {
+            vec![
+                r.staff_name.clone(),
+                r.role.clone(),
+                r.branch_name.clone().unwrap_or_default(),
+                r.scheduled_sessions.to_string(),
+                r.taught_count.to_string(),
+                r.absent_count.to_string(),
+                r.unmarked_count.to_string(),
+                r.substituted_in_count.to_string(),
+                r.distinct_days_taught.to_string(),
+                r.leave_days.to_string(),
+            ]
+        })
+        .collect();
+    crate::reports::ExportTable {
+        sheet_name: "Teacher Attendance",
+        headers: vec![
+            "instructor",
+            "role",
+            "branch",
+            "scheduled_sessions",
+            "taught_sessions",
+            "absent_sessions",
+            "unmarked_sessions",
+            "substituted_in",
+            "distinct_days_taught",
+            "leave_days",
+        ],
+        rows,
+    }
+}
+
+pub async fn export_teacher_summary_csv(
+    tx: &mut TenantTx,
+    actor: Actor,
+    query: TeacherSummaryQuery,
+) -> Result<String> {
+    let summary = teacher_summary(tx, actor, query).await?;
+    teacher_export_table(&summary).to_csv()
+}
+
+pub async fn export_teacher_summary_xlsx(
+    tx: &mut TenantTx,
+    actor: Actor,
+    query: TeacherSummaryQuery,
+) -> Result<Vec<u8>> {
+    let summary = teacher_summary(tx, actor, query).await?;
+    teacher_export_table(&summary).to_xlsx()
+}
+
+pub async fn list_teacher_leaves(
+    tx: &mut TenantTx,
+    actor: Actor,
+    query: StaffLeaveQuery,
+) -> Result<Vec<StaffLeaveItem>> {
+    actor.require(Capability::MarkOwnAttendance)?;
+    let today = tx.studio_today().await?;
+    let (from, to) = resolve_teacher_range(today, query.from, query.to)?;
+    let target_staff = if actor.role.can(Capability::MarkAnyAttendance) {
+        query.staff_id
+    } else {
+        if query.staff_id.is_some_and(|sid| sid != actor.staff_id) {
+            return Err(Error::Forbidden);
+        }
+        Some(actor.staff_id)
+    };
+    let rows = sqlx::query_as::<_, StaffLeaveItem>(
+        "SELECT sl.id, sl.staff_id, st.name AS staff_name, sl.leave_date,
+                sl.reason, sl.status::text AS status, sl.created_at
+           FROM staff_leaves sl
+           JOIN staff st ON st.org_id = sl.org_id AND st.id = sl.staff_id
+          WHERE sl.leave_date BETWEEN $1 AND $2
+            AND ($3::uuid IS NULL OR sl.staff_id = $3)
+          ORDER BY sl.leave_date DESC, lower(st.name), sl.id DESC
+          LIMIT 200",
+    )
+    .bind(from)
+    .bind(to)
+    .bind(target_staff)
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows)
+}
+
+pub async fn add_teacher_leave(
+    tx: &mut TenantTx,
+    actor: Actor,
+    req: NewStaffLeave,
+) -> Result<StaffLeaveItem> {
+    actor.require(Capability::MarkOwnAttendance)?;
+    let target_staff_id = match req.staff_id {
+        Some(sid) if sid != actor.staff_id => {
+            if !actor.role.can(Capability::MarkAnyAttendance) {
+                return Err(Error::Forbidden);
+            }
+            sid
+        }
+        Some(sid) => sid,
+        None => actor.staff_id,
+    };
+    let active: Option<bool> = sqlx::query_scalar("SELECT active FROM staff WHERE id = $1")
+        .bind(target_staff_id)
+        .fetch_optional(tx.conn())
+        .await?;
+    if active != Some(true) {
+        return Err(Error::Invalid("Choose an active staff member.".into()));
+    }
+    let reason = validate::optional(req.reason, 200, "Reason")?;
+
+    let leave_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO staff_leaves (org_id, staff_id, leave_date, reason)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id",
+    )
+    .bind(tx.org_id())
+    .bind(target_staff_id)
+    .bind(req.leave_date)
+    .bind(&reason)
+    .fetch_one(tx.conn())
+    .await?;
+
+    audit::record(
+        tx,
+        NewAuditEntry {
+            actor_staff_id: Some(actor.staff_id),
+            action: "teacher.leave_added".into(),
+            entity: "staff_leave".into(),
+            entity_id: Some(leave_id),
+            detail: json!({
+                "staff_id": target_staff_id,
+                "leave_date": req.leave_date.to_string(),
+            }),
+        },
+    )
+    .await?;
+
+    let item = sqlx::query_as::<_, StaffLeaveItem>(
+        "SELECT sl.id, sl.staff_id, st.name AS staff_name, sl.leave_date,
+                sl.reason, sl.status::text AS status, sl.created_at
+           FROM staff_leaves sl
+           JOIN staff st ON st.org_id = sl.org_id AND st.id = sl.staff_id
+          WHERE sl.id = $1",
+    )
+    .bind(leave_id)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(item)
+}
+
+pub async fn delete_teacher_leave(tx: &mut TenantTx, actor: Actor, leave_id: Uuid) -> Result<()> {
+    actor.require(Capability::MarkOwnAttendance)?;
+    let owner_staff_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT staff_id FROM staff_leaves WHERE id = $1")
+            .bind(leave_id)
+            .fetch_optional(tx.conn())
+            .await?;
+    let Some(staff_id) = owner_staff_id else {
+        return Err(Error::NotFound);
+    };
+    if staff_id != actor.staff_id && !actor.role.can(Capability::MarkAnyAttendance) {
+        return Err(Error::Forbidden);
+    }
+    sqlx::query("DELETE FROM staff_leaves WHERE id = $1")
+        .bind(leave_id)
+        .execute(tx.conn())
+        .await?;
+    audit::record(
+        tx,
+        NewAuditEntry {
+            actor_staff_id: Some(actor.staff_id),
+            action: "teacher.leave_deleted".into(),
+            entity: "staff_leave".into(),
+            entity_id: Some(leave_id),
+            detail: json!({ "staff_id": staff_id }),
+        },
+    )
+    .await?;
+    Ok(())
 }

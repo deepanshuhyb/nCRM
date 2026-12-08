@@ -7,13 +7,19 @@ import {
   getMe,
   getMessagingSettings,
   getStudio,
+  getTelephonySettings,
   listApiKeys,
   listFailedWebhookDeliveries,
   listWebhooks,
 } from "@/lib/api-server";
 
 import { StudioForm } from "../branches/branch-editors";
-import { ApiAndWebhooksCard, BillingPanel, EmbeddedWhatsAppCard } from "./studio-client";
+import {
+  ApiAndWebhooksCard,
+  BillingPanel,
+  EmbeddedWhatsAppCard,
+  TelephonySettingsCard,
+} from "./studio-client";
 
 export const metadata: Metadata = { title: "Billing & integrations" };
 
@@ -24,7 +30,7 @@ export default async function StudioSettingsPage({ searchParams }: PageProps<"/s
 
   const canManageStudio = can.has("manage_branches");
   const canUseInbox = can.has("use_inbox");
-  const [params, billing, apiKeys, webhooks, failedDeliveries, studio, messaging] = await Promise.all([
+  const [params, billing, apiKeys, webhooks, failedDeliveries, studio, messaging, telephony] = await Promise.all([
     searchParams,
     getBilling(),
     listApiKeys(),
@@ -32,6 +38,7 @@ export default async function StudioSettingsPage({ searchParams }: PageProps<"/s
     listFailedWebhookDeliveries(),
     canManageStudio ? getStudio() : Promise.resolve(null),
     canUseInbox ? getMessagingSettings() : Promise.resolve(null),
+    getTelephonySettings().catch(() => null),
   ]);
   const oauthCode = typeof params.code === "string" ? params.code.slice(0, 1024) : null;
   const oauthState = typeof params.state === "string" ? params.state.slice(0, 128) : null;
@@ -77,7 +84,12 @@ export default async function StudioSettingsPage({ searchParams }: PageProps<"/s
         oauthState={oauthState}
         tokenExpired={messaging?.meta_token_expired ?? false}
         hasStudioToken={messaging?.has_studio_waba_token ?? false}
+        igConnected={messaging?.ig_connected ?? false}
+        igAccountId={messaging?.ig_account_id ?? null}
+        igUsername={messaging?.ig_username ?? null}
+        metaPageId={messaging?.meta_page_id ?? null}
       />
+      {telephony ? <TelephonySettingsCard settings={telephony} /> : null}
       <ApiAndWebhooksCard
         apiKeys={apiKeys}
         webhooks={webhooks}

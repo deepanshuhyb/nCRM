@@ -104,3 +104,17 @@ pub fn verify_hmac_sha256_hex(secret: &[u8], body: &[u8], hex: &str) -> bool {
     mac.update(body);
     mac.verify_slice(&given).is_ok()
 }
+
+/// Constant-time comparison of two secret strings (e.g. webhook bearer tokens).
+pub fn verify_secret_constant_time(expected: &str, provided: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let mut mac_exp = HmacSha256::new_from_slice(b"ncrm.token.cmp").expect("HMAC key");
+    mac_exp.update(expected.as_bytes());
+    let expected_digest = mac_exp.finalize().into_bytes();
+
+    let mut mac_prov = HmacSha256::new_from_slice(b"ncrm.token.cmp").expect("HMAC key");
+    mac_prov.update(provided.as_bytes());
+    mac_prov.verify_slice(&expected_digest).is_ok()
+}

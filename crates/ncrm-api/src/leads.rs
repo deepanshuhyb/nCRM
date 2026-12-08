@@ -1,12 +1,20 @@
-//! `/leads`, `/public/leads/{slug}`, and `/webhooks/leads`.
+//! `/leads`, `/leads/export`, `/leads/import*`, `/public/leads/{slug}`,
+//! `/webhooks/leads`, and `/webhooks/email-inbound`.
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::Response;
 use axum::Json;
 use ncrm_core::access::Capability;
+use ncrm_core::attendance::{self, TrialSessionOption};
+use ncrm_core::crypto;
 use ncrm_core::db::TenantTx;
-use ncrm_core::leads::{self, ConvertLead, LeadSource, LeadStatus, NewLead, StudioLead};
+use ncrm_core::leads::{
+    self, AnalyticsQuery, ConvertLead, InboundEmailPayload, LeadAnalytics, LeadSource, LeadStatus,
+    NewLead, PatchLead, StudioLead,
+};
+use ncrm_core::leads_import::{self, LeadImportOptions, LeadImportResult, LeadPreview};
 use ncrm_core::orgs::{self, ChannelKind};
 use ncrm_core::whatsapp::MessageSender;
 use serde::Deserialize;
@@ -15,6 +23,7 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::extract::{parse_id, Body, Params, Staff};
+use crate::import::Upload;
 use crate::AppState;
 
 #[derive(Deserialize)]
@@ -86,10 +95,178 @@ pub async fn convert(
     Ok(Json(row))
 }
 
+/// `PATCH /leads/{id}`
+pub async fn patch(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+    Body(body): Body<PatchLead>,
+) -> Result<Json<StudioLead>, ApiError> {
+    who.require(Capability::ManageStudents)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let row = leads::patch(&mut tx, who.actor(), id, body).await?;
+    tx.commit().await?;
+    Ok(Json(row))
+}
+
+#[derive(Deserialize)]
+pub struct BookTrialBody {
+    pub session_id: Uuid,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+/// `POST /leads/{id}/trial`
+pub async fn book_trial(
+    State(state): State<AppState>,
+    who: Staff,
+    Path(id): Path<String>,
+    Body(body): Body<BookTrialBody>,
+) -> Result<Json<StudioLead>, ApiError> {
+    who.require(Capability::ManageStudents)?;
+    let id = parse_id(&id)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let row = leads::book_trial(&mut tx, who.actor(), id, body.session_id, body.notes).await?;
+    tx.commit().await?;
+    Ok(Json(row))
+}
+
+#[derive(Deserialize)]
+pub struct TrialSessionsQuery {
+    #[serde(default)]
+    pub branch_id: Option<Uuid>,
+}
+
+/// `GET /leads/trial-sessions?branch_id=`
+pub async fn trial_sessions(
+    State(state): State<AppState>,
+    who: Staff,
+    Params(q): Params<TrialSessionsQuery>,
+) -> Result<Json<Vec<TrialSessionOption>>, ApiError> {
+    who.require(Capability::ManageStudents)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let rows = attendance::upcoming_trial_sessions(&mut tx, who.actor(), q.branch_id).await?;
+    tx.commit().await?;
+    Ok(Json(rows))
+}
+
+/// `GET /leads/analytics?from=&to=&branch_id=`
+pub async fn analytics(
+    State(state): State<AppState>,
+    who: Staff,
+    Params(q): Params<AnalyticsQuery>,
+) -> Result<Json<LeadAnalytics>, ApiError> {
+    who.require(Capability::ManageStudents)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let summary = leads::analytics(&mut tx, who.actor(), q).await?;
+    tx.commit().await?;
+    Ok(Json(summary))
+}
+
+#[derive(Deserialize)]
+pub struct ExportLeadsQuery {
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub status: Option<LeadStatus>,
+    #[serde(default)]
+    pub branch_id: Option<Uuid>,
+}
+
+/// `GET /leads/export?format=csv|xlsx&status=&branch_id=`
+pub async fn export(
+    State(state): State<AppState>,
+    who: Staff,
+    Params(q): Params<ExportLeadsQuery>,
+) -> Result<Response, ApiError> {
+    who.require(Capability::ManageStudents)?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    if q.format.as_deref() == Some("xlsx") {
+        let bytes = leads::export_xlsx(&mut tx, who.actor(), q.status, q.branch_id).await?;
+        tx.commit().await?;
+        return Ok(crate::integrations::xlsx_response("ncrm-leads.xlsx", bytes));
+    }
+    let csv = leads::export_csv(&mut tx, who.actor(), q.status, q.branch_id).await?;
+    tx.commit().await?;
+    Ok(crate::integrations::csv_response("ncrm-leads.csv", csv))
+}
+
+async fn read_lead_sheet(bytes: Bytes) -> Result<ncrm_core::import::Sheet, ApiError> {
+    tokio::task::spawn_blocking(move || leads_import::read_lead_sheet(&bytes))
+        .await
+        .map_err(|e| ApiError::Internal(format!("spreadsheet reader stopped: {e}")))?
+        .map_err(ApiError::from)
+}
+
+/// `POST /leads/import/preview?branch_id=`
+pub async fn import_preview(
+    State(state): State<AppState>,
+    who: Staff,
+    Params(options): Params<LeadImportOptions>,
+    Upload(bytes): Upload,
+) -> Result<Json<LeadPreview>, ApiError> {
+    who.require(Capability::ManageStudents)?;
+    let sheet = read_lead_sheet(bytes).await?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let preview = leads_import::preview(&mut tx, who.actor(), &sheet, &options).await?;
+    tx.rollback().await?;
+    Ok(Json(preview))
+}
+
+/// `POST /leads/import?branch_id=`
+pub async fn import_commit(
+    State(state): State<AppState>,
+    who: Staff,
+    Params(options): Params<LeadImportOptions>,
+    Upload(bytes): Upload,
+) -> Result<(StatusCode, Json<LeadImportResult>), ApiError> {
+    who.require(Capability::ManageStudents)?;
+    let sheet = read_lead_sheet(bytes).await?;
+    let mut tx = TenantTx::begin(&state.pool, who.0.org_id).await?;
+    let res = leads_import::commit(&mut tx, who.actor(), &sheet, &options).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(res)))
+}
+
+#[derive(Deserialize)]
+pub struct TemplateQuery {
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// `GET /leads/import/template?format=csv|xlsx`
+pub async fn import_template(
+    _who: Staff,
+    Params(q): Params<TemplateQuery>,
+) -> Result<Response, ApiError> {
+    if q.format.as_deref() == Some("xlsx") {
+        let bytes = leads_import::template_xlsx()?;
+        return Ok(crate::integrations::xlsx_response(
+            "ncrm-leads-template.xlsx",
+            bytes,
+        ));
+    }
+    let csv = leads_import::template_csv()?;
+    Ok(crate::integrations::csv_response(
+        "ncrm-leads-template.csv",
+        csv,
+    ))
+}
+
 #[derive(Deserialize)]
 pub struct PublicLeadForm {
     pub name: String,
-    pub phone: String,
+    #[serde(default)]
+    pub phone: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub opportunity_name: Option<String>,
+    #[serde(default)]
+    pub society: Option<String>,
+    #[serde(default)]
+    pub branch_id: Option<Uuid>,
     #[serde(default)]
     pub interested_style: Option<String>,
     #[serde(default)]
@@ -98,18 +275,15 @@ pub struct PublicLeadForm {
     pub website: Option<String>,
 }
 
-/// `GET /public/leads/{slug}` — unauthenticated studio name lookup for the hosted inquiry page.
+/// `GET /public/leads/{slug}` — unauthenticated studio name, active branches & styles for inquiry page.
 pub async fn public_studio(
     State(state): State<AppState>,
     Path(slug): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    let org = orgs::find_by_slug(&state.pool, &slug)
+) -> Result<Json<ncrm_core::leads::PublicStudioMeta>, ApiError> {
+    let meta = leads::public_studio_meta(&state.pool, &slug)
         .await?
         .ok_or(ApiError::NotFound)?;
-    Ok(Json(json!({
-        "slug": org.slug,
-        "studio_name": org.name,
-    })))
+    Ok(Json(meta))
 }
 
 /// `POST /public/leads/{slug}` — unauthenticated rate-limited website inquiry intake.
@@ -134,11 +308,14 @@ pub async fn public_form(
         NewLead {
             name: body.name,
             phone: body.phone,
+            email: body.email,
+            opportunity_name: body.opportunity_name,
+            society: body.society,
             source: LeadSource::Form,
             interested_style: body.interested_style,
             notes: body.notes,
-            branch_id: None,
-            external_lead_id: None,
+            branch_id: body.branch_id,
+            ..Default::default()
         },
     )
     .await?;
@@ -147,6 +324,38 @@ pub async fn public_form(
         StatusCode::CREATED,
         Json(json!({ "id": lead.id, "status": lead.status })),
     ))
+}
+
+/// `POST /webhooks/email-inbound` — signed inbound Email-to-Lead intake (outside origin_guard).
+pub async fn email_inbound_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let Some(secret) = state.inbound_email_secret.as_deref() else {
+        return Ok(StatusCode::NOT_FOUND);
+    };
+    let hmac_ok = headers
+        .get("x-email-signature-256")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|sig| {
+            let hex = sig.strip_prefix("sha256=").unwrap_or(sig);
+            crypto::verify_hmac_sha256_hex(secret.as_bytes(), &body, hex)
+        });
+    let bearer_ok = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|tok| crypto::verify_secret_constant_time(secret, tok.trim()));
+    if !hmac_ok && !bearer_ok {
+        return Ok(StatusCode::UNAUTHORIZED);
+    }
+
+    let Ok(payload) = serde_json::from_slice::<InboundEmailPayload>(&body) else {
+        return Ok(StatusCode::OK);
+    };
+    let _ = leads::receive_inbound_email(&state.pool, payload).await?;
+    Ok(StatusCode::OK)
 }
 
 /// `POST /webhooks/leads` — HMAC-signed Meta Lead Ads & Instagram lead intake.
@@ -200,7 +409,15 @@ pub async fn meta_webhook(
                     .get("leadgen_id")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
-                if let Some(phone) = val.get("phone_number").and_then(|v| v.as_str()) {
+                let phone = val
+                    .get("phone_number")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let email = val
+                    .get("email")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                if phone.is_some() || email.is_some() {
                     let name = val
                         .get("full_name")
                         .and_then(|v| v.as_str())
@@ -214,12 +431,12 @@ pub async fn meta_webhook(
                         &mut tx,
                         NewLead {
                             name: name.to_string(),
-                            phone: phone.to_string(),
+                            phone,
+                            email,
                             source: LeadSource::MetaLeadAd,
                             interested_style: style,
-                            notes: None,
-                            branch_id: None,
                             external_lead_id: ext_id,
+                            ..Default::default()
                         },
                     )
                     .await;
@@ -237,6 +454,7 @@ pub async fn meta_webhook(
                         base_client.clone(),
                         leadgen_id,
                         campaign_hint,
+                        LeadSource::MetaLeadAd,
                     );
                 }
             } else if field == "instagram_lead" {
@@ -249,35 +467,55 @@ pub async fn meta_webhook(
                 else {
                     continue;
                 };
-                let Some(phone) = val.get("phone_number").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let name = val
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Instagram Lead");
-                let ext_id = val
-                    .get("lead_id")
+                let phone = val
+                    .get("phone_number")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
-                let mut tx = TenantTx::begin(&state.pool, org_id).await?;
-                let _ = leads::capture(
-                    &mut tx,
-                    NewLead {
-                        name: name.to_string(),
-                        phone: phone.to_string(),
-                        source: LeadSource::Instagram,
-                        interested_style: None,
-                        notes: val
-                            .get("notes")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string),
-                        branch_id: None,
-                        external_lead_id: ext_id,
-                    },
-                )
-                .await;
-                let _ = tx.commit().await;
+                let email = val
+                    .get("email")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let ext_id = val
+                    .get("lead_id")
+                    .or_else(|| val.get("leadgen_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                if phone.is_some() || email.is_some() {
+                    let name = val
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Instagram Lead");
+                    let mut tx = TenantTx::begin(&state.pool, org_id).await?;
+                    let _ = leads::capture(
+                        &mut tx,
+                        NewLead {
+                            name: name.to_string(),
+                            phone,
+                            email,
+                            source: LeadSource::Instagram,
+                            source_tag: Some("IG-student".into()),
+                            notes: val
+                                .get("notes")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string),
+                            external_lead_id: ext_id,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                    let _ = tx.commit().await;
+                } else if let (Some(leadgen_id), MessageSender::Cloud(base_client)) =
+                    (ext_id, &state.messages)
+                {
+                    hydrate_meta_lead_soon(
+                        &state,
+                        org_id,
+                        base_client.clone(),
+                        leadgen_id,
+                        None,
+                        LeadSource::Instagram,
+                    );
+                }
             }
         }
     }
@@ -291,6 +529,7 @@ fn hydrate_meta_lead_soon(
     base_client: ncrm_core::whatsapp::WhatsApp,
     leadgen_id: String,
     campaign_hint: Option<String>,
+    source: LeadSource,
 ) {
     let pool = state.pool.clone();
     let key = state.auth.encryption_key();
@@ -329,12 +568,11 @@ fn hydrate_meta_lead_soon(
                 &mut wtx,
                 NewLead {
                     name,
-                    phone,
-                    source: LeadSource::MetaLeadAd,
+                    phone: Some(phone),
+                    source,
                     interested_style: style,
-                    notes: None,
-                    branch_id: None,
                     external_lead_id: Some(leadgen_id),
+                    ..Default::default()
                 },
             )
             .await;

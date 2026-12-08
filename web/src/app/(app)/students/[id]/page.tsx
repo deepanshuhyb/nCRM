@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 import { BackdatedPill } from "@/components/backdated-pill";
+import { ClickToCallButton } from "@/components/click-to-call-button";
 import { Dots } from "@/components/graphs";
 import { Tabs } from "@/components/tabs";
 import { Travels } from "@/components/travel";
@@ -17,6 +18,7 @@ import {
   getStudentCredits,
   getStudentEnrollments,
   getStudentFees,
+  getStudentMessages,
   getSummary,
   listBatches,
   listBranches,
@@ -25,6 +27,7 @@ import {
   listStudentProgress,
 } from "@/lib/api-server";
 import { ageFrom, formatDate, formatPercent, formatPhone, formatRupees, scheduleSummary } from "@/lib/format";
+import { channelLabel } from "@/lib/inbox-words";
 import { ATTENDANCE_LABEL, PAYMENT_METHOD_LABEL, RELATION_LABEL, STATUS_LABEL } from "@/lib/types";
 
 import { AdjustCredits, JoinClassForm, SellPackForm } from "./student-classes";
@@ -42,7 +45,8 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
   const canFees = can.has("manage_fees");
   const canAdjust = can.has("adjust_fees");
   const canManageClasses = can.has("manage_classes");
-  const [student, branches, enrollments, credits, batches, plans, summary, attendance, breaks, consents, progress, fees, rzp] = await Promise.all([
+  const canUseInbox = can.has("use_inbox");
+  const [student, branches, enrollments, credits, batches, plans, summary, attendance, breaks, consents, progress, fees, rzp, messageLogs] = await Promise.all([
     getStudent(id),
     listBranches(),
     getStudentEnrollments(id),
@@ -56,6 +60,7 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
     listStudentProgress(id),
     canFees ? getStudentFees(id) : null,
     canFees ? getRazorpaySettings() : null,
+    canUseInbox ? getStudentMessages(id).catch(() => null) : null,
   ]);
   const onBreakNow = breaks.some((b) => b.active_now);
   const short = (iso: string) => formatDate(iso).replace(/ \d{4}$/, "");
@@ -69,6 +74,7 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
   const isMinor = age !== null && age < 18;
   const consentNeedsAction = isMinor && student.parental_consent_status !== "verified";
   const branch = branches.find((b) => b.id === student.branch_id);
+  const primaryPhone = student.contacts.find((c) => c.is_primary)?.phone ?? student.contacts[0]?.phone ?? null;
   const statusClass = student.status === "active" ? "tag tag-good" : student.status === "paused" ? "tag tag-quiet" : "tag tag-attn";
 
   const marks = [...attendance.recent].reverse();
@@ -86,6 +92,20 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
       : []),
     { id: "attendance", label: "Attendance" },
     { id: "progress", label: "Progress", badge: progress.length > 0 ? <span className="tag tag-quiet hidden sm:inline-flex">{progress.length}</span> : undefined },
+    ...(messageLogs
+      ? [
+          {
+            id: "messages",
+            label: "Messages",
+            badge:
+              messageLogs.threads.reduce((acc, t) => acc + t.messages.length, 0) > 0 ? (
+                <span className="tag tag-quiet hidden sm:inline-flex">
+                  {messageLogs.threads.reduce((acc, t) => acc + t.messages.length, 0)}
+                </span>
+              ) : undefined,
+          },
+        ]
+      : []),
     { id: "details", label: "Details", badge: consentNeedsAction ? <span className="tag tag-attn">Consent</span> : undefined },
   ];
   const attendanceDots =
@@ -413,6 +433,8 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
         student={{
           id: student.id,
           name: student.name,
+          email: student.email,
+          society: student.society,
           date_of_birth: student.date_of_birth,
           branch_id: student.branch_id,
           status: student.status,
@@ -437,6 +459,57 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
     />
   );
 
+  const messagesPanel = messageLogs ? (
+    <section aria-label="Messages" className="panel flex flex-col gap-4 p-5 sm:p-6">
+      <SectionHeader
+        title="Communication log"
+        aside="WhatsApp conversations across this student's linked family contacts."
+      />
+      {messageLogs.threads.length === 0 ? (
+        <p className="soft m-0 text-sm">
+          No WhatsApp messages recorded for {student.name}&apos;s contacts yet.
+        </p>
+      ) : (
+        <div className="flex flex-col gap-4">
+          {messageLogs.threads.map((t) => (
+            <div key={t.id} className="flex flex-col gap-2 rounded-lg border border-(--line) p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="tag tag-quiet">{channelLabel(t.channel)}</span>
+                  <span className="font-bold">
+                    {t.contact_name ?? (t.phone ? formatPhone(t.phone) : t.external_handle ? `@${t.external_handle}` : "Instagram DM")}
+                  </span>
+                  <span className="muted text-xs">
+                    {t.phone ? formatPhone(t.phone) : t.external_handle ? `@${t.external_handle}` : "Instagram DM"}
+                  </span>
+                  {t.needs_staff ? <span className="tag tag-attn">Needs reply</span> : null}
+                </div>
+                <Link href={`/inbox/${t.id}`} className="btn btn-quiet min-h-[40px] inline-flex items-center text-xs">
+                  Open in Inbox
+                </Link>
+              </div>
+              <ol className="m-0 flex max-h-72 list-none flex-col gap-2 overflow-y-auto p-0">
+                {t.messages.map((m) => (
+                  <li
+                    key={m.id}
+                    className="bubble"
+                    data-from={m.direction === "in" ? "them" : m.author === "bot" ? "bot" : "us"}
+                  >
+                    <p className="m-0 whitespace-pre-wrap break-words text-sm">{m.body}</p>
+                    <p className="bubble-meta m-0">
+                      {m.direction === "out" ? `${m.author === "bot" ? "Bot" : (m.staff_name ?? "Team")} · ` : ""}
+                      {formatDate(m.on_date)} {m.at_time}
+                    </p>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  ) : null;
+
   return (
     <Page>
       <PageHeader
@@ -448,13 +521,24 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
         }
         lead={
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            {[age !== null ? `Age ${age}` : null, branch?.name, `Joined ${formatDate(student.joined_on)}`].filter(Boolean).join(" · ")}
+            {[
+              age !== null ? `Age ${age}` : null,
+              branch?.name,
+              student.society,
+              student.email,
+              `Joined ${formatDate(student.joined_on)}`,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
             <BackdatedPill date={student.joined_on} enteredOn={student.entered_on} />
           </span>
         }
       >
         <span className={statusClass}>{STATUS_LABEL[student.status]}</span>
         {onBreakNow ? <span className="tag tag-quiet">On break</span> : null}
+        {canUseInbox && primaryPhone ? (
+          <ClickToCallButton studentId={student.id} toPhone={primaryPhone} label="Call" />
+        ) : null}
       </PageHeader>
 
       <div className={`grid gap-2.5 sm:gap-[18px] ${fees ? "grid-cols-3" : "grid-cols-2"}`}>
@@ -506,7 +590,11 @@ export default async function StudentPage({ params }: PageProps<"/students/[id]"
         </div>
       ) : null}
 
-      <Tabs label={`${student.name}'s record`} tabs={tabs} panels={[classesPanel, ...(fees ? [feesPanel] : []), attendancePanel, progressPanel, detailsPanel]} />
+      <Tabs
+        label={`${student.name}'s record`}
+        tabs={tabs}
+        panels={[classesPanel, ...(fees ? [feesPanel] : []), attendancePanel, progressPanel, ...(messagesPanel ? [messagesPanel] : []), detailsPanel]}
+      />
     </Page>
   );
 }

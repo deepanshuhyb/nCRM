@@ -21,8 +21,9 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use ncrm_core::bot;
 use ncrm_core::db::TenantTx;
-use ncrm_core::messaging::{self, Incoming, MessageStatus};
-use ncrm_core::whatsapp::{parse_webhook, WebhookEvent};
+use ncrm_core::instagram;
+use ncrm_core::messaging::{self, Incoming, IncomingInstagram, MessageStatus};
+use ncrm_core::whatsapp::{parse_webhook, InboundMedia, MessageSender, WebhookEvent};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -98,14 +99,23 @@ pub async fn deliver(
                 let got = messaging::receive_incoming(
                     &mut tx,
                     &Incoming {
-                        from,
+                        from: from.clone(),
                         wa_message_id,
-                        text,
-                        profile_name,
+                        text: text.clone(),
+                        profile_name: profile_name.clone(),
                     },
                     media.as_ref(),
                 )
                 .await?;
+                if got.new {
+                    let _ = ncrm_core::leads::ensure_from_inbound_whatsapp(
+                        &mut tx,
+                        &from,
+                        profile_name.as_deref(),
+                        &text,
+                    )
+                    .await;
+                }
                 tx.commit().await?;
                 if got.new {
                     answer_soon(&state, org_id, got.conversation_id);
@@ -138,6 +148,28 @@ pub async fn deliver(
                 .await?;
                 tx.commit().await?;
             }
+            WebhookEvent::Call {
+                to_number_id,
+                call_id,
+                from,
+                event,
+                profile_name,
+            } => {
+                let Some(org_id) = messaging::studio_for_number(&state.pool, &to_number_id).await?
+                else {
+                    continue;
+                };
+                let mut tx = TenantTx::begin(&state.pool, org_id).await?;
+                ncrm_core::telephony::record_whatsapp_call(
+                    &mut tx,
+                    &from,
+                    &call_id,
+                    &event,
+                    profile_name.as_deref(),
+                )
+                .await?;
+                tx.commit().await?;
+            }
         }
     }
     Ok(StatusCode::OK)
@@ -163,6 +195,92 @@ fn answer_soon(state: &AppState, org_id: Uuid, conversation_id: Uuid) {
             Err(error) => tracing::warn!(%org_id, %error, "the bot could not answer"),
         }
     });
+}
+
+/// `POST /webhooks/instagram`: incoming Instagram Direct Messages signed by Meta.
+pub async fn deliver_instagram(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let Some(hook) = state.webhook.as_ref() else {
+        return Ok(StatusCode::NOT_FOUND);
+    };
+    let signature = headers
+        .get("x-hub-signature-256")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !hook.signature_is_valid(&body, signature) {
+        return Ok(StatusCode::UNAUTHORIZED);
+    }
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return Ok(StatusCode::OK);
+    };
+
+    for ev in instagram::parse_webhook(&json) {
+        let Some(org_id) = messaging::studio_for_instagram(&state.pool, &ev.recipient_id).await?
+        else {
+            tracing::warn!("an Instagram DM arrived for an account no studio has");
+            continue;
+        };
+
+        let mut profile_name = None;
+        let mut external_handle = None;
+        if let MessageSender::Cloud(base_client) = &state.messages {
+            let mut ktx = TenantTx::begin(&state.pool, org_id).await?;
+            let studio_tok =
+                ncrm_core::orgs::decrypted_ig_token(&mut ktx, &state.auth.encryption_key()).await?;
+            ktx.commit().await?;
+            let tok = studio_tok.as_deref().unwrap_or_else(|| base_client.token());
+            let (pname, handle) = instagram::fetch_profile(
+                base_client.http(),
+                base_client.api_base(),
+                tok,
+                &ev.sender_ig_id,
+            )
+            .await;
+            profile_name = pname;
+            external_handle = handle;
+        }
+
+        let media = ev.attachment_url.as_ref().map(|url| InboundMedia {
+            wa_media_id: url.chars().take(200).collect(),
+            mime_type: ev.attachment_type.as_deref().map(|t| match t {
+                "image" => "image/jpeg".to_string(),
+                "audio" => "audio/mpeg".to_string(),
+                "video" => "video/mp4".to_string(),
+                _ => "application/octet-stream".to_string(),
+            }),
+            filename: None,
+        });
+
+        let mut tx = TenantTx::begin(&state.pool, org_id).await?;
+        let lead = ncrm_core::leads::ensure_from_inbound_instagram(
+            &mut tx,
+            &ev.sender_ig_id,
+            external_handle.as_deref().or(profile_name.as_deref()),
+            &ev.text,
+        )
+        .await?;
+        let got = messaging::receive_instagram_incoming(
+            &mut tx,
+            &IncomingInstagram {
+                sender_ig_id: ev.sender_ig_id,
+                message_id: ev.message_id,
+                text: ev.text,
+                profile_name,
+                external_handle,
+                lead_id: lead.map(|l| l.id),
+            },
+            media.as_ref(),
+        )
+        .await?;
+        tx.commit().await?;
+        if got.new {
+            answer_soon(&state, org_id, got.conversation_id);
+        }
+    }
+    Ok(StatusCode::OK)
 }
 
 /// `POST /webhooks/razorpay`: verify per-studio HMAC signature and mark payment link paid.

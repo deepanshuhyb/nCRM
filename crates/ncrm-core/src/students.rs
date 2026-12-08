@@ -53,6 +53,8 @@ pub struct Student {
     pub org_id: Uuid,
     pub branch_id: Option<Uuid>,
     pub name: String,
+    pub email: Option<String>,
+    pub society: Option<String>,
     pub date_of_birth: Option<Date>,
     pub status: StudentStatus,
     pub notes: Option<String>,
@@ -209,9 +211,13 @@ pub struct NewContact {
     pub is_primary: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct NewStudent {
     pub name: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub society: Option<String>,
     pub date_of_birth: Option<Date>,
     pub branch_id: Option<Uuid>,
     pub notes: Option<String>,
@@ -226,6 +232,10 @@ pub struct NewStudent {
 #[derive(Debug, Clone, Deserialize)]
 pub struct StudentEdit {
     pub name: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub society: Option<String>,
     pub date_of_birth: Option<Date>,
     pub branch_id: Option<Uuid>,
     pub status: StudentStatus,
@@ -244,7 +254,7 @@ pub struct ListQuery {
 }
 
 const STUDENT_COLUMNS: &str =
-    "id, org_id, branch_id, name, date_of_birth, status, notes, joined_on,
+    "id, org_id, branch_id, name, email, society, date_of_birth, status, notes, joined_on,
      studio_date(org_id, created_at) AS entered_on, created_at, updated_at,
      version, parental_consent_status, erased_at";
 
@@ -264,9 +274,15 @@ pub(crate) async fn create_via(
 ) -> Result<Uuid> {
     actor.require(Capability::ManageStudents)?;
     let name = clean_name(&new.name)?;
+    let email = validate::optional_email(new.email)?;
+    let society = validate::optional(new.society, 120, "Society")?;
     let today = tx.studio_today().await?;
+    check_dates(
+        new.date_of_birth,
+        joined_on_val(&new.joined_on, today),
+        today,
+    )?;
     let joined_on = new.joined_on.unwrap_or(today);
-    check_dates(new.date_of_birth, joined_on, today)?;
     let notes = clean_notes(new.notes)?;
     let contacts = clean_contacts(new.contacts)?;
     let consent_status = if is_minor(new.date_of_birth, today) {
@@ -279,13 +295,15 @@ pub(crate) async fn create_via(
     crate::billing::enforce_student_quota(tx, 1).await?;
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO students
-            (org_id, branch_id, name, date_of_birth, notes, joined_on, parental_consent_status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+            (org_id, branch_id, name, email, society, date_of_birth, notes, joined_on, parental_consent_status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          RETURNING id",
     )
     .bind(org_id)
     .bind(new.branch_id)
     .bind(&name)
+    .bind(&email)
+    .bind(&society)
     .bind(new.date_of_birth)
     .bind(notes)
     .bind(joined_on)
@@ -425,6 +443,8 @@ pub async fn update_with_version(
 ) -> Result<StudentDetail> {
     actor.require(Capability::ManageStudents)?;
     let name = clean_name(&edit.name)?;
+    let email = validate::optional_email(edit.email)?;
+    let society = validate::optional(edit.society, 120, "Society")?;
     let today = tx.studio_today().await?;
     check_dates(edit.date_of_birth, edit.joined_on, today)?;
     let notes = clean_notes(edit.notes)?;
@@ -471,7 +491,9 @@ pub async fn update_with_version(
                 -- The day they left: set once when the status becomes
                 -- 'left', kept through later edits, cleared if they return.
                 left_on = CASE WHEN $5 = 'left'::student_status
-                               THEN greatest(coalesce(left_on, $8), $7) END
+                               THEN greatest(coalesce(left_on, $8), $7) END,
+                email = $11,
+                society = $12
           WHERE id = $1 AND ($10::integer IS NULL OR version = $10)",
     )
     .bind(id)
@@ -484,6 +506,8 @@ pub async fn update_with_version(
     .bind(today)
     .bind(&consent_status)
     .bind(expected_version)
+    .bind(&email)
+    .bind(&society)
     .execute(tx.conn())
     .await?;
     if done.rows_affected() == 0 {
@@ -503,6 +527,12 @@ pub async fn update_with_version(
     let mut detail = serde_json::Map::new();
     if before.name != name {
         changed.push("name");
+    }
+    if before.email != email {
+        changed.push("email");
+    }
+    if before.society != society {
+        changed.push("society");
     }
     if before.date_of_birth != edit.date_of_birth {
         changed.push("date_of_birth");
@@ -1053,6 +1083,8 @@ pub async fn erase_person(
     sqlx::query(
         "UPDATE students
             SET name = $2,
+                email = NULL,
+                society = NULL,
                 date_of_birth = NULL,
                 notes = NULL,
                 status = 'left',
@@ -1324,6 +1356,10 @@ pub async fn add_progress(
     .fetch_one(tx.conn())
     .await?;
     Ok(row)
+}
+
+fn joined_on_val(opt: &Option<Date>, today: Date) -> Date {
+    opt.unwrap_or(today)
 }
 
 fn clean_name(name: &str) -> Result<String> {

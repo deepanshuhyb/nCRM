@@ -65,6 +65,8 @@ async fn new_student(t: &mut TenantTx, who: Actor, name: &str) -> Uuid {
         who,
         NewStudent {
             name: name.into(),
+            email: None,
+            society: None,
             date_of_birth: None,
             branch_id: None,
             notes: None,
@@ -728,6 +730,8 @@ async fn unmarked_classes_and_absence_streaks_raise_alerts(pool: PgPool) {
         w.chirag,
         StudentEdit {
             name: "Chirag".into(),
+            email: None,
+            society: None,
             date_of_birth: None,
             branch_id: None,
             status: StudentStatus::Paused,
@@ -1284,4 +1288,142 @@ async fn student_breaks_skip_rosters_streaks_and_open_spots(pool: PgPool) {
     let today_after_id = session_on(&mut t, &w, w.today).await;
     let today_after = attendance::get(&mut t, desk, today_after_id).await.unwrap();
     assert_eq!(today_after.summary.expected, 3);
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn phase_c_teacher_attendance_summary_and_leaves(pool: PgPool) {
+    use ncrm_core::attendance::{NewStaffLeave, TeacherSummaryQuery};
+
+    let w = world(&pool, "phase-c-teachers").await;
+    let mut t = tx(&pool, &w).await;
+    let desk = actor(&w.desk);
+    let teacher = actor(&w.teacher);
+    let other_teacher = actor(&w.other_teacher);
+
+    let yest = w.today - Duration::days(1);
+    let yest_sid = session_on(&mut t, &w, yest).await;
+    let today_sid = session_on(&mut t, &w, w.today).await;
+
+    // Usual teacher teaches yesterday; other_teacher substitutes today.
+    attendance::set_teacher(
+        &mut t,
+        teacher,
+        yest_sid,
+        TeacherMark {
+            present: true,
+            instructor_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    attendance::set_teacher(
+        &mut t,
+        desk,
+        today_sid,
+        TeacherMark {
+            present: true,
+            instructor_id: Some(w.other_teacher.id),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Add teacher leave + verify instructor cannot submit leave for someone else.
+    let err_other_leave = attendance::add_teacher_leave(
+        &mut t,
+        teacher,
+        NewStaffLeave {
+            staff_id: Some(w.other_teacher.id),
+            leave_date: w.today,
+            reason: Some("Unauthorized".into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err_other_leave, Error::Forbidden));
+
+    let leave = attendance::add_teacher_leave(
+        &mut t,
+        desk,
+        NewStaffLeave {
+            staff_id: Some(w.teacher.id),
+            leave_date: w.today,
+            reason: Some("Out of station".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(leave.staff_id, w.teacher.id);
+
+    let sum_desk = attendance::teacher_summary(
+        &mut t,
+        desk,
+        TeacherSummaryQuery {
+            from: Some(yest),
+            to: Some(w.today),
+            branch_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let r_teacher = sum_desk
+        .instructors
+        .iter()
+        .find(|r| r.staff_id == w.teacher.id)
+        .unwrap();
+    assert_eq!(r_teacher.taught_count, 1);
+    assert_eq!(r_teacher.distinct_days_taught, 1);
+    assert_eq!(r_teacher.leave_days, 1);
+
+    let r_other = sum_desk
+        .instructors
+        .iter()
+        .find(|r| r.staff_id == w.other_teacher.id)
+        .unwrap();
+    assert_eq!(r_other.taught_count, 1);
+    assert_eq!(r_other.substituted_in_count, 1);
+
+    // Instructor only sees self in summary and cannot delete another staff's leave.
+    let sum_self = attendance::teacher_summary(
+        &mut t,
+        other_teacher,
+        TeacherSummaryQuery {
+            from: Some(yest),
+            to: Some(w.today),
+            branch_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sum_self.instructors.len(), 1);
+    assert_eq!(sum_self.instructors[0].staff_id, w.other_teacher.id);
+
+    let del_forbidden = attendance::delete_teacher_leave(&mut t, other_teacher, leave.id)
+        .await
+        .unwrap_err();
+    assert!(matches!(del_forbidden, Error::Forbidden));
+
+    attendance::delete_teacher_leave(&mut t, desk, leave.id)
+        .await
+        .unwrap();
+    let sum_after = attendance::teacher_summary(
+        &mut t,
+        desk,
+        TeacherSummaryQuery {
+            from: Some(yest),
+            to: Some(w.today),
+            branch_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sum_after
+            .instructors
+            .iter()
+            .find(|r| r.staff_id == w.teacher.id)
+            .unwrap()
+            .leave_days,
+        0
+    );
 }

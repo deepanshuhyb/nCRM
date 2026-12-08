@@ -165,6 +165,255 @@ with sync_playwright() as p:
         return f"after switching off: {off.strip()}"
     step("switch the bot off and back to the menu", bot_mode)
 
+    def leads_intake_import_export():
+        uniq = int(time.time()) % 100000
+        pg.goto(B + "/inquire/rhythm-house", wait_until="networkidle")
+        pg.get_by_label("Student or parent name").fill(f"Public Lead {uniq}")
+        pg.get_by_label("WhatsApp or mobile number").fill(f"98111{uniq:05d}")
+        pg.get_by_label("Email").fill(f"lead{uniq}@example.com")
+        pg.get_by_label("Residential society").fill("Supertech Livingston")
+        pg.get_by_role("button", name="Request a trial").click()
+        expect(pg.get_by_text("Inquiry received")).to_be_visible(timeout=10000)
+
+        pg.goto(B + "/leads/import", wait_until="networkidle")
+        csv_payload = (
+            "Name,Opportunity Name,Phone,Email,Residential Society,Source,Expected Revenue,Priority\n"
+            f"Sheet Lead {uniq},Kathak Kids,98222{uniq:05d},sheet{uniq}@example.com,Cleo County,Call,3000,4\n"
+        ).encode()
+        pg.locator("#lead-file-input").set_input_files({
+            "name": "leads.csv",
+            "mimeType": "text/csv",
+            "buffer": csv_payload,
+        })
+        expect(pg.get_by_text("1 ready of 1 rows")).to_be_visible(timeout=10000)
+        pg.get_by_role("button", name="Import 1 leads").click()
+        expect(pg.get_by_text("1 lead imported")).to_be_visible(timeout=10000)
+
+        pg.goto(B + "/leads", wait_until="networkidle")
+        expect(pg.get_by_text(f"Sheet Lead {uniq}")).to_be_visible(timeout=10000)
+        with pg.expect_download() as dl:
+            pg.get_by_role("link", name="Export Excel").click()
+        assert dl.value.suggested_filename.endswith(".xlsx")
+        shot("leads_phase_a")
+        return "inquire, bulk lead import, xlsx export ok"
+    step("phase A: lead inquiry, bulk import, and Excel export", leads_intake_import_export)
+
+    def kanban_trials_and_analytics():
+        uniq = int(time.time()) % 100000
+        lead_name = f"Kanban Trial {uniq}"
+        pg.set_viewport_size({"width": 1400, "height": 900})
+        try:
+            pg.goto(B + "/leads", wait_until="networkidle")
+            pg.get_by_role("button", name="+ Add enquiry").click()
+            pg.get_by_label("Quick lead name").fill(lead_name)
+            pg.get_by_label("Quick lead mobile").fill(f"98333{uniq:05d}")
+            pg.get_by_label("Quick lead society").fill("Eldeco Utopia")
+            pg.get_by_label("Quick lead expected revenue").fill("3000")
+            pg.get_by_role("button", name="Save").click()
+            card = pg.locator("article", has_text=lead_name).first
+            expect(card).to_be_visible(timeout=10000)
+
+            pg.get_by_role("button", name="About New Enquiry stage").click()
+            expect(pg.get_by_text("All incoming inquiries from forms")).to_be_visible()
+
+            card.get_by_label(f"Move stage for {lead_name}").select_option("qualified")
+            pg.wait_for_timeout(400)
+            qual_col = pg.locator("section[aria-label='Qualified']")
+            expect(qual_col.get_by_text(lead_name)).to_be_visible(timeout=10000)
+
+            qual_card = qual_col.locator("article", has_text=lead_name).first
+            qual_card.get_by_role("button", name="Book trial").click()
+            dialog = pg.get_by_role("dialog")
+            expect(dialog).to_be_visible(timeout=10000)
+            dialog.locator("button:not([disabled])", has_text="Book trial").first.click()
+            trial_col = pg.locator("section[aria-label='TRIAL BOOKED']")
+            expect(trial_col.get_by_text(lead_name)).to_be_visible(timeout=10000)
+
+            trial_card = trial_col.locator("article", has_text=lead_name).first
+            trial_card.get_by_label(f"Move stage for {lead_name}").select_option("follow_up")
+            follow_col = pg.locator("section[aria-label='Follow Up']")
+            expect(follow_col.get_by_text(lead_name)).to_be_visible(timeout=10000)
+
+            follow_col.locator("article", has_text=lead_name).first.get_by_role("button", name="Admit").click()
+            conv_dialog = pg.get_by_role("dialog")
+            expect(conv_dialog).to_be_visible()
+            conv_dialog.get_by_role("button", name="Confirm admission").click()
+            conv_col = pg.locator("section[aria-label='Admission Confirmed']")
+            expect(conv_col.get_by_text(lead_name)).to_be_visible(timeout=10000)
+            shot("leads_kanban_desktop")
+
+            pg.goto(B + "/leads?view=analytics", wait_until="networkidle")
+            expect(pg.get_by_text("7-stage funnel breakdown")).to_be_visible()
+            expect(pg.get_by_text("Lead attribution by source")).to_be_visible()
+            shot("leads_analytics")
+        finally:
+            pg.set_viewport_size({"width": 390, "height": 844})
+        return "7-col kanban, stage move, trial booking, convert, analytics ok"
+    step("phase B: kanban pipeline, trial booking, and analytics", kanban_trials_and_analytics)
+
+    def operational_dashboards():
+        # 1. Unified Red/Green Fees Dashboard & Month-wise recovery
+        pg.goto(B + "/fees", wait_until="networkidle")
+        expect(pg.get_by_role("heading", name=re.compile("fee (status|recovery)"))).to_be_visible()
+        pg.get_by_role("link", name="Paid", exact=True).click()
+        pg.wait_for_url(re.compile("status=paid"))
+        expect(pg.locator(".tag-good", has_text="Paid").first).to_be_visible(timeout=10000)
+
+        pg.get_by_role("link", name="Pending", exact=True).click()
+        pg.wait_for_url(re.compile("status=pending"))
+        pg.get_by_label("Recovery cycle").select_option(index=1)
+        pg.get_by_role("button", name="Apply").click()
+        pg.wait_for_url(re.compile("month="))
+        with pg.expect_download() as dl:
+            pg.get_by_role("link", name="Export Excel").click()
+        assert dl.value.suggested_filename.endswith(".xlsx")
+        shot("fees_phase_c")
+
+        # 2. Teacher Attendance Dashboard & Leaves CRUD
+        pg.goto(B + "/attendance/teachers", wait_until="networkidle")
+        expect(pg.get_by_role("heading", name="Teacher Attendance")).to_be_visible()
+        expect(pg.get_by_text("Instructor attendance log")).to_be_visible()
+        leave_reason = f"Playwright Leave {int(time.time()) % 10000}"
+        pg.get_by_label("Reason (optional)").fill(leave_reason)
+        pg.get_by_role("button", name="Record leave").click()
+        expect(pg.get_by_text(leave_reason)).to_be_visible(timeout=10000)
+        pg.locator("li", has_text=leave_reason).get_by_role("button", name="Remove").click()
+        expect(pg.get_by_text(leave_reason)).to_be_hidden(timeout=10000)
+        shot("teacher_attendance")
+
+        # 3. Reports branch filter, 6-month rollup, and Attendance Excel export
+        pg.goto(B + "/reports", wait_until="networkidle")
+        expect(pg.get_by_text("6-month comparative roll-up")).to_be_visible()
+        with pg.expect_download() as rep_dl:
+            pg.get_by_role("link", name="Attendance Excel").click()
+        assert rep_dl.value.suggested_filename.endswith(".xlsx")
+        shot("reports_phase_c")
+        return "fees red/green & month filter, teacher leaves, reports rollup & xlsx ok"
+    step("phase C: fees recovery, teacher attendance, and reports", operational_dashboards)
+
+    def chatbox_and_quick_replies():
+        pg.goto(B + "/leads", wait_until="networkidle")
+        pg.get_by_role("button", name=re.compile("Chatbox")).click()
+        dlg = pg.get_by_role("dialog", name="Academy Chatbox")
+        expect(dlg).to_be_visible()
+        # Open the first conversation in the Chatbox popover.
+        first_thread = dlg.locator("ul li button").first
+        expect(first_thread).to_be_visible(timeout=10000)
+        first_thread.click()
+        qr_btn = dlg.get_by_role("button", name=re.compile("Quick replies"))
+        if qr_btn.count() > 0:
+            qr_btn.click()
+            expect(dlg.get_by_placeholder("Search saved replies…")).to_be_visible(timeout=10000)
+        shot("chatbox_popover")
+        dlg.get_by_role("button", name="Close").click()
+        expect(dlg).to_be_hidden()
+
+        # Manage and use Saved Quick Replies on /inbox/[id]
+        pg.goto(B + "/inbox", wait_until="networkidle")
+        pg.locator("a[href^='/inbox/']").first.click()
+        pg.wait_for_url(re.compile("/inbox/[0-9a-f-]+"), timeout=10000)
+        qr_title = f"Trial Invite {int(time.time()) % 10000}"
+        pg.get_by_role("button", name="Add template").click()
+        pg.get_by_label("Template title").fill(qr_title)
+        pg.get_by_label(re.compile("Message text")).fill("Hi {{name}}, book a trial at {{studio}} via {{inquiry_url}}")
+        pg.get_by_role("button", name="Save quick reply").click()
+        qr_row = pg.locator("li", has_text=qr_title)
+        expect(qr_row).to_be_visible(timeout=10000)
+        qr_row.get_by_role("button", name="Insert").click()
+        expect(pg.locator("#reply-text")).to_have_value(re.compile("Rhythm House"))
+        qr_row.get_by_role("button", name="Delete").click()
+        expect(qr_row).to_be_hidden(timeout=10000)
+        shot("inbox_quick_replies")
+
+        # Verify student profile #messages tab renders Communication log
+        pg.goto(profile + "#messages", wait_until="networkidle")
+        pg.get_by_role("tab", name=re.compile("Messages")).click()
+        expect(pg.get_by_role("heading", name="Communication log")).to_be_visible()
+        shot("student_messages_tab")
+        return "chatbox popover, quick replies CRUD+insert, student #messages ok"
+    step("phase D: chatbox popover, quick replies, and student messages", chatbox_and_quick_replies)
+
+    def instagram_omnichannel():
+        import subprocess, pathlib
+        root = pathlib.Path(__file__).resolve().parents[2]
+        ig_handle = f"rhea.dance.{int(time.time()) % 10000}"
+        ig_msg = f"Can you share custom batch pricing for my group? ({int(time.time()) % 10000})"
+        subprocess.run(
+            [str(root / "target/debug/ncrm-admin"), "instagram", "say", "rhythm-house", ig_handle, ig_msg],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
+        )
+        # Verify Instagram DM auto-lead on /leads already has Messages button before phone linking
+        pg.goto(B + "/leads?view=list&q=" + ig_handle, wait_until="networkidle")
+        expect(pg.get_by_role("button", name="Messages").first).to_be_visible(timeout=15000)
+
+        pg.goto(B + "/inbox?filter=instagram", wait_until="networkidle")
+        ig_row = pg.locator("main ul a", has_text=ig_handle).first
+        expect(ig_row).to_be_visible(timeout=15000)
+        expect(ig_row.get_by_text("Instagram")).to_be_visible()
+        ig_row.click()
+        pg.wait_for_url(re.compile("/inbox/[0-9a-f-]+"), timeout=15000)
+        expect(pg.get_by_text(ig_msg)).to_be_visible(timeout=10000)
+        pg.locator("#reply-text").fill("Sure! We will share custom group pricing shortly.")
+        pg.get_by_role("button", name="Send on Instagram").click()
+        expect(pg.get_by_text("Sure! We will share custom group pricing shortly.")).to_be_visible(timeout=15000)
+        # Link phone number onto IG conversation
+        link_input = pg.get_by_label(re.compile("Link mobile number"))
+        if link_input.count() > 0:
+            link_input.fill("9877712345")
+            pg.get_by_role("button", name="Link phone").click()
+            expect(pg.get_by_text("+91 98777 12345")).to_be_visible(timeout=15000)
+        shot("instagram_inbox")
+        return f"@{ig_handle} DM reply + link phone ok"
+    step("phase E: instagram omnichannel DM, auto-lead, reply, and link", instagram_omnichannel)
+
+    def calls_telephony():
+        import subprocess, pathlib
+        root = pathlib.Path(__file__).resolve().parents[2]
+        pg.goto(B + "/calls", wait_until="networkidle")
+        expect(pg.get_by_role("heading", name=re.compile("Calls & campaigns"))).to_be_visible()
+
+        # 1. Click-to-call dialer
+        dial_num = "9822299887"
+        pg.get_by_label("Recipient phone").fill(dial_num)
+        pg.get_by_role("button", name="Dial now").click()
+        expect(pg.get_by_text(re.compile(r"\+91\s?98222\s?99887")).first).to_be_visible(timeout=15000)
+
+        # 2. Preview bulk campaign audience & create campaign if leads matched
+        pg.get_by_role("button", name="Preview audience").click()
+        expect(pg.get_by_text(re.compile(r"Matched \d+ callable"))).to_be_visible(timeout=15000)
+        matched_text = pg.get_by_text(re.compile(r"Matched \d+ callable")).inner_text()
+        if not matched_text.startswith("Matched 0 "):
+            cname = f"Flow Bulk {int(time.time()) % 10000}"
+            pg.get_by_label("Campaign name").fill(cname)
+            pg.get_by_role("button", name="Create & start").click()
+            camp_item = pg.locator("li", has_text=cname).first
+            expect(camp_item).to_be_visible(timeout=15000)
+            expect(camp_item.get_by_text("completed")).to_be_visible(timeout=15000)
+
+        # 3. Simulated inbound WhatsApp Voice call triggers pop-up banner & closes cleanly
+        subprocess.run(
+            [
+                str(root / "target/debug/ncrm-admin"),
+                "call",
+                "ring",
+                "rhythm-house",
+                dial_num,
+                "whatsapp_voice",
+                "Inbound WA Caller",
+            ],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
+        )
+        pg.reload(wait_until="networkidle")
+        popup_region = pg.get_by_role("region", name="Incoming calls")
+        expect(popup_region).to_be_visible(timeout=15000)
+        expect(popup_region.get_by_text("WhatsApp Voice")).to_be_visible()
+        expect(popup_region.get_by_text("Inbound WA Caller")).to_be_visible()
+        shot("calls_phase_f")
+        popup_region.get_by_role("button", name="Log & close").click()
+        expect(popup_region).to_be_hidden(timeout=15000)
+        return "quick dial, campaign preview/create, and inbound WA call popup ok"
+    step("phase F: cloud telephony /calls dial, bulk campaign, and simulated inbound popup", calls_telephony)
+
     def theme():
         pg.goto(B + "/", wait_until="networkidle")
         before = pg.evaluate("document.documentElement.dataset.theme || ''")

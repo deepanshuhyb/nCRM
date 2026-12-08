@@ -12,6 +12,8 @@ import type {
   FailedWebhookDelivery,
   IssuedApiKey,
   StudioWebhook,
+  TelephonyProvider,
+  TelephonySettings,
 } from "@/lib/types";
 
 function msg(err: unknown) {
@@ -209,11 +211,19 @@ export function EmbeddedWhatsAppCard({
   oauthState = null,
   tokenExpired = false,
   hasStudioToken = false,
+  igConnected = false,
+  igAccountId: savedIgAccountId = null,
+  igUsername = null,
+  metaPageId: savedMetaPageId = null,
 }: {
   oauthCode?: string | null;
   oauthState?: string | null;
   tokenExpired?: boolean;
   hasStudioToken?: boolean;
+  igConnected?: boolean;
+  igAccountId?: string | null;
+  igUsername?: string | null;
+  metaPageId?: string | null;
 }) {
   const router = useRouter();
   const [phoneNumberId, setPhoneNumberId] = useState("");
@@ -312,6 +322,14 @@ export function EmbeddedWhatsAppCard({
         </p>
       ) : hasStudioToken ? (
         <p className="m-0 text-sm font-semibold">Studio-specific Meta WABA token stored (encrypted).</p>
+      ) : null}
+      {igConnected ? (
+        <p className="row m-0 p-3 text-sm">
+          <strong>Instagram DMs linked</strong>
+          {igUsername ? ` · @${igUsername}` : ""}
+          {savedIgAccountId ? ` · IG ID ${savedIgAccountId}` : ""}
+          {savedMetaPageId ? ` · Page ${savedMetaPageId}` : ""}
+        </p>
       ) : null}
       {hasCallbackCode ? (
         <p role="status" className="row m-0 p-3 text-sm font-semibold">
@@ -635,6 +653,172 @@ export function ApiAndWebhooksCard({
         </p>
       ) : null}
       </div>
+    </details>
+  );
+}
+
+export function TelephonySettingsCard({ settings }: { settings: TelephonySettings }) {
+  const router = useRouter();
+  const [provider, setProvider] = useState<TelephonyProvider>(settings.provider);
+  const [accountSid, setAccountSid] = useState(settings.account_sid ?? "");
+  const [apiBase, setApiBase] = useState(settings.api_base ?? "");
+  const [callerId, setCallerId] = useState(settings.caller_id ?? "");
+  const [authToken, setAuthToken] = useState("");
+  const [webhookSecret, setWebhookSecret] = useState("");
+  const [hoursStart, setHoursStart] = useState(String(settings.calling_hours_start));
+  const [hoursEnd, setHoursEnd] = useState(String(settings.calling_hours_end));
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setSaved(null);
+    setError(null);
+    try {
+      await apiSend<TelephonySettings>("PUT", "/studio/telephony", {
+        provider,
+        account_sid: accountSid.trim() || null,
+        api_base: apiBase.trim() || null,
+        caller_id: callerId.trim() || null,
+        auth_token: authToken.trim() || null,
+        webhook_secret: webhookSecret.trim() || null,
+        calling_hours_start: Number(hoursStart) || 9,
+        calling_hours_end: Number(hoursEnd) || 21,
+      });
+      setAuthToken("");
+      setWebhookSecret("");
+      setSaved("Telephony provider settings saved.");
+      router.refresh();
+    } catch (err) {
+      setError(msg(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <details className="panel disclosure">
+      <summary className="flex min-h-[56px] items-center gap-3 px-6 font-semibold">
+        <span>Cloud telephony &amp; calling API</span>
+        <span className="ml-auto flex items-center gap-1.5">
+          <span className="tag tag-quiet">{settings.provider}</span>
+          {settings.caller_id ? (
+            <span className="tag tag-good">{settings.caller_id}</span>
+          ) : null}
+        </span>
+      </summary>
+      <form
+        onSubmit={(e) => void save(e)}
+        className="grid grid-cols-1 gap-3 border-t border-(--line) px-6 py-5 sm:grid-cols-2"
+      >
+        <label className="flex flex-col gap-1">
+          <span className="text-sm font-semibold">Provider</span>
+          <select
+            aria-label="Telephony provider"
+            className="select"
+            value={provider}
+            onChange={(e) => setProvider(e.target.value as TelephonyProvider)}
+          >
+            <option value="test_mode">Test mode / simulator</option>
+            <option value="twilio">Twilio</option>
+            <option value="exotel">Exotel</option>
+            <option value="ozonetel">Ozonetel</option>
+          </select>
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-sm font-semibold">Studio caller ID / DID</span>
+          <input
+            aria-label="Studio caller ID"
+            className="field"
+            placeholder="+918012345678"
+            value={callerId}
+            onChange={(e) => setCallerId(e.target.value)}
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-sm font-semibold">Account SID</span>
+          <input
+            aria-label="Telephony account SID"
+            className="field"
+            placeholder="AC..."
+            value={accountSid}
+            onChange={(e) => setAccountSid(e.target.value)}
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-sm font-semibold">API base URL (optional)</span>
+          <input
+            aria-label="Telephony API base URL"
+            className="field"
+            placeholder="https://api.twilio.com/2010-04-01"
+            value={apiBase}
+            onChange={(e) => setApiBase(e.target.value)}
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-sm font-semibold">
+            Auth token {settings.has_auth_token ? "(configured)" : ""}
+          </span>
+          <input
+            aria-label="Telephony auth token"
+            type="password"
+            className="field"
+            placeholder={settings.has_auth_token ? "Leave blank to keep existing" : "Enter token"}
+            value={authToken}
+            onChange={(e) => setAuthToken(e.target.value)}
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-sm font-semibold">
+            Webhook HMAC secret {settings.has_webhook_secret ? "(configured)" : ""}
+          </span>
+          <input
+            aria-label="Telephony webhook secret"
+            type="password"
+            className="field"
+            placeholder={settings.has_webhook_secret ? "Leave blank to keep existing" : "12+ character secret"}
+            value={webhookSecret}
+            onChange={(e) => setWebhookSecret(e.target.value)}
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-sm font-semibold">Calling hours start (0-23)</span>
+          <input
+            aria-label="Calling hours start"
+            type="number"
+            min={0}
+            max={23}
+            className="field"
+            value={hoursStart}
+            onChange={(e) => setHoursStart(e.target.value)}
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-sm font-semibold">Calling hours end (1-24)</span>
+          <input
+            aria-label="Calling hours end"
+            type="number"
+            min={1}
+            max={24}
+            className="field"
+            value={hoursEnd}
+            onChange={(e) => setHoursEnd(e.target.value)}
+          />
+        </label>
+        <p className="caption m-0 sm:col-span-2">
+          Inbound call webhook URL: <code>/webhooks/telephony/{provider}</code> (sign body with{" "}
+          <code>X-Webhook-Signature: sha256=&lt;hmac&gt;</code>).
+        </p>
+        <div className="flex flex-wrap items-center gap-3 sm:col-span-2">
+          <button type="submit" className="btn btn-primary min-h-[44px]" disabled={busy}>
+            {busy ? "Saving…" : "Save telephony settings"}
+          </button>
+          {saved ? <span role="status" className="good-text text-sm font-semibold">{saved}</span> : null}
+          {error ? <span role="alert" className="field-error text-sm">{error}</span> : null}
+        </div>
+      </form>
     </details>
   );
 }

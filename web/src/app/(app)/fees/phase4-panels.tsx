@@ -139,15 +139,22 @@ export function FeeRemindersCard({
       </summary>
       <div className="flex flex-col gap-4 px-6 pb-6">
         <form onSubmit={save} className="flex flex-col gap-3">
-          <label className="flex items-center gap-2 text-sm font-semibold">
-            <input
-              type="checkbox"
-              checked={enabled}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={enabled}
+              aria-label="Automatic WhatsApp fee reminders"
+              className={`btn min-h-[40px] text-sm ${enabled ? "btn-primary" : "btn-ghost"}`}
               disabled={!canEdit || busy}
-              onChange={(e) => setEnabled(e.target.checked)}
-            />
-            Send WhatsApp reminders automatically (falls back to this list if no template or phone)
-          </label>
+              onClick={() => setEnabled((v) => !v)}
+            >
+              {enabled ? "Reminders On" : "Reminders Off"}
+            </button>
+            <span className="text-sm font-semibold">
+              Send WhatsApp reminders automatically (falls back to this list if no template or phone)
+            </span>
+          </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <label className="flex flex-col gap-1">
               <span className="field-label">Days before due</span>
